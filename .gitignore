@@ -36,3 +36,6 @@ htmlcov/
 
 # Linting
 .ruff_cache/
+
+# Local worktrees
+.worktrees/
