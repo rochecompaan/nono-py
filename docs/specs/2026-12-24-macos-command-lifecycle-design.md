@@ -195,7 +195,7 @@ The supervisor assumes these responsibilities:
   loss.
 - Return the direct-child exit result and cleanup result.
 - Write durable lifecycle status when the caller provides a status directory.
-- Release task ports and exit after cleanup.
+- Exit after cleanup.
 
 The Python-side Rust caller keeps these responsibilities:
 
@@ -376,11 +376,16 @@ The supervisor uses `task_name_for_pid` and `task_info` with `TASK_AUDIT_TOKEN`
 for audit tokens, `proc_signal_with_audittoken` for signals, and
 `mach_port_deallocate` for port release.
 
-For each candidate process, the supervisor opens the port and reads the token
-first, and checks membership second. If the PID is reused between these steps, the
-token is stale and the kernel rejects the signal with `ESRCH`. An `exec` also
-makes a token stale, so the supervisor reads the token again from the held port
-and retries when the process is still the same one. No signal uses a numeric PID.
+The kernel's unique process ID identifies a process. It is never reused and does
+not change on `exec`. Membership is checked between two reads of this ID, so a PID
+that is reused during the check is not adopted.
+
+The supervisor holds no task ports, because `exec` gives a process a new task and
+makes a held port stale. For each signal it opens the port, reads the token,
+releases the port, and then confirms the unique ID. If the PID was reused before
+the confirmation, the supervisor sends nothing. If the process exits or calls
+`exec` after it, the kernel rejects the token with `ESRCH` and the supervisor
+starts again. No signal uses a numeric PID.
 
 ### Cleanup
 
@@ -393,7 +398,7 @@ cleanup operation. The supervisor performs this sequence:
 3. Send `SIGKILL` to every member.
 4. Reap the direct child when it has not already been reaped.
 5. Discover again until no live member remains. A zombie is not live.
-6. Release the ports, and write the terminal status when requested.
+6. Write the terminal status when requested.
 7. Send `finished` when a caller remains.
 
 One attempt has a deadline of 2 seconds. When it expires, the supervisor makes one

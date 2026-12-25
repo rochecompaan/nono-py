@@ -1,0 +1,15 @@
+//! Finding and signalling the processes of one execution on macOS.
+//!
+//! The logic depends only on [`DarwinApi`], so its tests run on every system.
+
+mod api;
+#[cfg(test)]
+mod fake;
+mod membership;
+#[cfg(target_os = "macos")]
+mod system;
+
+pub use api::{AuditToken, DarwinApi, DarwinError, ProcessInfo, SandboxQuery, SignalResult};
+pub use membership::Membership;
+#[cfg(target_os = "macos")]
+pub use system::SystemApi;
