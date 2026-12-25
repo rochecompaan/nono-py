@@ -42,12 +42,18 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
                 "the command has no audit token",
             ));
         }
-        Ok(Self {
+        Ok(Self::recover(api, membership, root))
+    }
+
+    /// Takes over a tree whose supervisor died. The root can already be gone,
+    /// because cleanup finds the other members by their sandbox.
+    pub fn recover(api: &'a A, membership: Membership, root: ProcessIdentity) -> Self {
+        Self {
             api,
             membership,
             root,
             members: BTreeMap::from([(root.unique_id, root)]),
-        })
+        }
     }
 
     pub fn root(&self) -> ProcessIdentity {
@@ -325,6 +331,23 @@ mod tests {
             );
             assert!(api.processes.borrow()[&child].info.zombie);
         }
+    }
+
+    #[test]
+    fn recovery_works_after_the_root_is_gone() {
+        let api = FakeApi::default();
+        let bystander = api.spawn(Sandbox::None);
+        let root = api.spawn(member());
+        api.spawn(member());
+        let identity = api.processes.borrow()[&root].info.identity;
+        // The PID of the root now belongs to another process.
+        api.spawn_at(root, Sandbox::None);
+        let mut tree = CommandTree::recover(&api, Membership::new(ID), identity);
+        assert_eq!(
+            tree.cleanup(ATTEMPT, &mut || {}),
+            Ok(CleanupOutcome::Complete)
+        );
+        assert_eq!(live(&api), [bystander, root]);
     }
 
     #[test]

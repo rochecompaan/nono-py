@@ -9,6 +9,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
     thread,
     time::{Duration, Instant},
 };
@@ -61,6 +62,7 @@ pub fn request(program: &str, arguments: &[&str], writable: &Path) -> ExecutionR
         "/System",
         "/Library",
         "/private/etc",
+        "/private/var/select",
         "/dev",
     ] {
         caps = caps.allow_path(path, AccessMode::Read).unwrap();
@@ -69,17 +71,24 @@ pub fn request(program: &str, arguments: &[&str], writable: &Path) -> ExecutionR
     let arguments = std::iter::once(&program).chain(arguments);
     ExecutionRequest {
         version: PROTOCOL_VERSION,
-        execution_id: "0123456789abcdef".repeat(2),
+        execution_id: unique_id(),
         caller_pid: std::process::id() as i32,
         capabilities: CapabilityData::from_caps(&caps),
         program: program.into(),
         arguments: arguments.map(|value| value.as_bytes().to_vec()).collect(),
         environment: vec![b"PATH=/usr/bin:/bin".to_vec()],
-        working_directory: None,
+        working_directory: Some(b"/usr".to_vec()),
         timeout_secs: Some(20.0),
         limits: Limits::default(),
         lifecycle_dir: None,
     }
+}
+
+/// Tests run in parallel, and cleanup stops every process with the same ID.
+fn unique_id() -> String {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{:016x}{number:016x}", std::process::id())
 }
 
 pub fn shell(script: &str, writable: &Path) -> ExecutionRequest {
