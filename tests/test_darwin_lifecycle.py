@@ -24,15 +24,19 @@ if os.fork() == 0:
     os.setsid()
     if {double_fork} and os.fork():
         os._exit(0)
-    null = os.open(os.devnull, os.O_RDWR)
+    # The sandbox does not permit writes to /dev/null.
+    log = os.open(pid_file + ".log", os.O_RDWR | os.O_CREAT)
     for fd in (0, 1, 2):
-        os.dup2(null, fd)
+        os.dup2(log, fd)
     with open(pid_file + ".tmp", "w") as f:
         f.write(str(os.getpid()))
     os.rename(pid_file + ".tmp", pid_file)
     time.sleep(60)
     os._exit(0)
+deadline = time.monotonic() + 20
 while not os.path.exists(pid_file):
+    if time.monotonic() > deadline:
+        sys.exit("the descendant did not start")
     time.sleep(0.01)
 time.sleep(60 if ending == "wait" else 0)
 """

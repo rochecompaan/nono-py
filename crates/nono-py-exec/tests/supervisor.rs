@@ -87,10 +87,7 @@ fn a_timeout_returns_124() {
 fn a_background_process_is_stopped_after_a_normal_exit() {
     let dir = TempDir::new("background");
     let pid_file = dir.path("pid");
-    let script = format!(
-        "sleep 60 >/dev/null 2>&1 & echo $! > {}",
-        pid_file.display()
-    );
+    let script = format!("sleep 60 >{0}.log 2>&1 & echo $! > {0}", pid_file.display());
     assert_eq!(finish(&mut Supervisor::start(&shell(&script, &dir.0))), 0);
     let pid: i32 = std::fs::read_to_string(pid_file)
         .unwrap()

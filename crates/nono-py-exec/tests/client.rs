@@ -89,7 +89,7 @@ fn a_killed_supervisor_is_an_error_and_its_command_is_stopped() {
     let dir = TempDir::new("client-killed");
     let (pids, ready) = (dir.path("pids"), dir.path("ready"));
     let script = format!(
-        "sleep 60 >/dev/null 2>&1 & echo $PPID > {0}; echo $$ >> {0}; echo $! >> {0}; \
+        "sleep 60 >{0}.log 2>&1 & echo $PPID > {0}; echo $$ >> {0}; echo $! >> {0}; \
          touch {1}; sleep 60",
         pids.display(),
         ready.display()
