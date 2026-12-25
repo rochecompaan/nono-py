@@ -210,18 +210,14 @@ fn spawn(supervisor: &Path) -> io::Result<Running> {
 
     let _guard = SPAWN.lock().unwrap_or_else(PoisonError::into_inner);
     // Before the pipes, which could otherwise take the number of a closed input.
-    let stdin = match duplicate(libc::STDIN_FILENO) {
-        Ok(stdin) => stdin,
-        Err(_) => duplicate(File::open("/dev/null")?.as_raw_fd())?,
+    let stdin = if has_standard_input() {
+        duplicate(libc::STDIN_FILENO)?
+    } else {
+        duplicate(File::open("/dev/null")?.as_raw_fd())?
     };
     let (control, their_control) = UnixStream::pair()?;
     let (stdout, their_stdout) = io::pipe()?;
     let (stderr, their_stderr) = io::pipe()?;
-    // Another execution duplicates descriptor 0 as its input. If it is closed, no
-    // descriptor of this execution may take its place after the lock is released.
-    let control = UnixStream::from(duplicate(control.as_raw_fd())?);
-    let stdout = io::PipeReader::from(duplicate(stdout.as_raw_fd())?);
-    let stderr = io::PipeReader::from(duplicate(stderr.as_raw_fd())?);
     let descriptors = [
         stdin,
         duplicate(their_stdout.as_raw_fd())?,
@@ -242,6 +238,15 @@ fn spawn(supervisor: &Path) -> io::Result<Running> {
         stdout,
         stderr,
     })
+}
+
+/// If the application closed its standard input, any descriptor that it opens later
+/// can get the number 0. Such a descriptor is normally close-on-exec, and a standard
+/// input never is, because a new program would not receive it.
+fn has_standard_input() -> bool {
+    // SAFETY: fcntl has no memory preconditions here.
+    let flags = unsafe { libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) };
+    flags >= 0 && flags & libc::FD_CLOEXEC == 0
 }
 
 fn duplicate(fd: c_int) -> io::Result<OwnedFd> {

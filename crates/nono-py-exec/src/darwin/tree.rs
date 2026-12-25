@@ -288,7 +288,10 @@ mod tests {
     use super::*;
 
     const ID: &str = "00000000000000000000000000000001";
-    const ATTEMPT: Duration = Duration::from_millis(60);
+    /// For a cleanup that must use up its attempts.
+    const ATTEMPT: Duration = Duration::from_millis(200);
+    /// For a cleanup that must succeed, also on a slow machine.
+    const GENEROUS: Duration = Duration::from_secs(10);
 
     fn member() -> Sandbox {
         Sandbox::Tagged(ID.into())
@@ -298,9 +301,17 @@ mod tests {
         CommandTree::attach(api, Membership::new(ID), root).unwrap()
     }
 
-    /// Cleans up and reaps the root, as the supervisor does.
     fn cleanup(api: &FakeApi, root: i32) -> Result<CleanupOutcome, DarwinError> {
-        attach(api, root).cleanup(ATTEMPT, &mut || {
+        cleanup_within(GENEROUS, api, root)
+    }
+
+    /// Cleans up and reaps the root, as the supervisor does.
+    fn cleanup_within(
+        limit: Duration,
+        api: &FakeApi,
+        root: i32,
+    ) -> Result<CleanupOutcome, DarwinError> {
+        attach(api, root).cleanup(limit, &mut || {
             api.processes
                 .borrow_mut()
                 .retain(|pid, p| *pid != root || !p.info.zombie);
@@ -398,7 +409,7 @@ mod tests {
         let api = FakeApi::default();
         let root = api.spawn(member());
         api.exits_after_each_listing.set(true);
-        let error = cleanup(&api, root).unwrap_err();
+        let error = cleanup_within(ATTEMPT, &api, root).unwrap_err();
         assert!(error.to_string().contains("may remain"), "{error}");
     }
 
@@ -459,7 +470,7 @@ mod tests {
             });
             let mut old = attach(&api, root);
             assert_eq!(
-                old.cleanup(ATTEMPT, &mut || {}),
+                old.cleanup(GENEROUS, &mut || {}),
                 Ok(CleanupOutcome::Complete)
             );
             let process = &api.processes.borrow()[&child];
@@ -492,7 +503,7 @@ mod tests {
                 api.change(root, |p| p.info.zombie = true);
             }
             assert_eq!(
-                tree.cleanup(ATTEMPT, &mut || {}),
+                tree.cleanup(GENEROUS, &mut || {}),
                 Ok(CleanupOutcome::Complete)
             );
             assert!(api.processes.borrow()[&child].info.zombie);
@@ -510,7 +521,7 @@ mod tests {
         api.spawn_at(root, Sandbox::None);
         let mut tree = CommandTree::recover(&api, Membership::new(ID), identity);
         assert_eq!(
-            tree.cleanup(ATTEMPT, &mut || {}),
+            tree.cleanup(GENEROUS, &mut || {}),
             Ok(CleanupOutcome::Complete)
         );
         assert_eq!(live(&api), [bystander, root]);
@@ -524,7 +535,7 @@ mod tests {
         api.change(child, |p| p.kills_ignored = u32::MAX);
         let started = Instant::now();
         assert_eq!(
-            cleanup(&api, root),
+            cleanup_within(ATTEMPT, &api, root),
             Ok(CleanupOutcome::Incomplete {
                 remaining: vec![child]
             })
@@ -539,7 +550,7 @@ mod tests {
         let broken = api.spawn(member());
         api.change(broken, |p| p.token_fails = true);
         api.spawn(member());
-        let error = cleanup(&api, root).unwrap_err();
+        let error = cleanup_within(ATTEMPT, &api, root).unwrap_err();
         assert_eq!(error.pid, Some(broken));
         assert_eq!(live(&api), [broken]);
     }

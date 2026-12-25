@@ -223,7 +223,7 @@ The caller starts the supervisor with `posix_spawn` and these settings:
 
 | Descriptor | Content |
 | --- | --- |
-| 0 | The caller's standard input, or `/dev/null` when it is closed |
+| 0 | The caller's standard input, or `/dev/null` when it is closed or close-on-exec |
 | 1 | Write end of the command's standard output pipe |
 | 2 | Write end of the command's standard error pipe |
 | 3 | Control socket, one end of a private `socketpair` |
