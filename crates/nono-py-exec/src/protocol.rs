@@ -6,6 +6,7 @@ use std::{
     fmt,
     io::{self, Read, Write},
     path::PathBuf,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -183,10 +184,23 @@ impl ExecutionRequest {
             self.timeout_secs.is_none_or(|t| t.is_finite() && t >= 0.0),
             "the timeout must be finite and not negative",
         )?;
+        self.deadline()?;
         require(
             self.lifecycle_dir.as_ref().is_none_or(|d| d.is_absolute()),
             "lifecycle_dir must be absolute",
         )
+    }
+
+    /// The end of a timeout that starts now. `None` means that there is no timeout.
+    pub fn deadline(&self) -> Result<Option<Instant>, ProtocolError> {
+        let Some(seconds) = self.timeout_secs else {
+            return Ok(None);
+        };
+        Duration::try_from_secs_f64(seconds)
+            .ok()
+            .and_then(|timeout| Instant::now().checked_add(timeout))
+            .map(Some)
+            .ok_or_else(|| ProtocolError::Invalid("the timeout is too large".into()))
     }
 }
 
@@ -279,6 +293,7 @@ mod tests {
             ("negative timeout", |r| r.timeout_secs = Some(-1.0)),
             ("NaN timeout", |r| r.timeout_secs = Some(f64::NAN)),
             ("infinite timeout", |r| r.timeout_secs = Some(f64::INFINITY)),
+            ("huge timeout", |r| r.timeout_secs = Some(1e300)),
             ("relative lifecycle_dir", |r| {
                 r.lifecycle_dir = Some("status".into());
             }),

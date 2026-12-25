@@ -216,7 +216,8 @@ unsandboxed. The child receives only the capabilities in `caps`.
 <ParamField path="timeout_secs" type="float | None">
   Maximum runtime in seconds. The value must be finite. On timeout,
   `sandboxed_exec()` returns exit code `124`. On Linux it kills the command's
-  process group. On macOS it stops [every descendant](#macos-command-lifecycle).
+  process group. On macOS it stops [every descendant](#macos-command-lifecycle),
+  and it raises `RuntimeError` instead if that fails or the output is incomplete.
 </ParamField>
 
 <ParamField path="env" type="list[tuple[str, str]] | None">
@@ -249,11 +250,17 @@ unsandboxed. The child receives only the capabilities in `caps`.
 **Returns:** `ExecResult` with `stdout`, `stderr`, and `exit_code`.
 
 **Raises:**
-- `RuntimeError` - Fork failed, sandbox setup failed, or command could not be
-  executed. On macOS also: a descendant could not be stopped, the output is
-  incomplete, or the system is older than macOS 14
+- `RuntimeError` - The command could not be started or supervised. On macOS also:
+  a descendant could not be stopped, the output is incomplete, `status.json`
+  already exists, the sandbox does not protect it, or the system is older than
+  macOS 14
 - `ValueError` - Command is empty, timeout is negative or not finite,
-  `max_processes` is zero, or `lifecycle_dir` is not usable
+  `max_processes` is zero, or `lifecycle_dir` does not exist, is not private, or
+  is writable by the command
+
+Some failures return an exit code and a message in `stderr` instead: `126` when
+the sandbox, a limit, or `cwd` could not be applied, and `127` when the program
+could not be executed.
 
 ### Example
 
@@ -326,8 +333,9 @@ result = sandboxed_exec(caps, ["python", "agent.py"], lifecycle_dir="/path/to/st
 ```
 
 The directory must exist, belong to the current user, and not be writable by its
-group or by others. Use a new directory for each execution. `caps` must not let
-the command write there, because the command could then report its own cleanup.
+group or by others. Use a new directory for each execution, and a path without
+symbolic links. `caps` must not let the command write there, or move the directory
+or any of its parents, because the command could then report its own cleanup.
 
 The supervisor replaces `status.json` in one step at each change:
 
@@ -347,16 +355,20 @@ The supervisor replaces `status.json` in one step at each change:
 | `starting` | The command has not started. `child` is `null`. |
 | `running` | The command can run. |
 | `cleaning` | The supervisor is stopping the remaining processes. |
-| `succeeded` | No process of the command remains. This is not the command's own result, and a command that never started also ends here. |
+| `succeeded` | No live process of the command remains. This is not the command's own result, and a command that never started also ends here. |
 | `failed` | Processes may remain. `error` contains the reason. |
 
 After the runner has killed the calling process, it must do these steps:
 
 1. Create `status.json` with exclusive creation (`open(path, "x")`). If this
    succeeds, no command has started, and none can start later.
-2. If the file exists, wait for `succeeded` or `failed`.
-3. If the `supervisor` process is no longer alive and the state is neither of
-   these, treat the cleanup as failed.
+2. If the file exists, wait for `succeeded` or `failed`, but only until a deadline.
+   Cleanup normally takes less than five seconds.
+3. Treat the cleanup as failed in each of these cases:
+   - The deadline expires.
+   - The file is malformed, or its `version` is not `1`.
+   - The state is not final, and the `supervisor` process is no longer alive.
+     Compare the start time as well as the PID, because macOS reuses PIDs.
 
 #### Limits
 
@@ -365,8 +377,12 @@ After the runner has killed the calling process, it must do these steps:
 - The supervisor finds descendants with `sandbox_check`, a private macOS
   interface. If a macOS release changes it, `sandboxed_exec()` raises an error
   before the command runs.
-- If the supervisor itself is killed, the caller stops the command once and
-  raises `RuntimeError`. If the caller is also dead, processes can remain.
+- If the supervisor itself is killed or suspended, the caller tries once to stop
+  the command, and raises `RuntimeError` that states whether processes remain. If
+  the caller is also dead, processes can remain. A command can do this to its
+  supervisor only when `caps` permits signals to processes outside the sandbox.
+- If other processes of the user exit so quickly that the supervisor cannot
+  complete one check, it reports a failed cleanup, although nothing may remain.
 - If a process outside the command holds its output open, `sandboxed_exec()`
   raises `RuntimeError` after two seconds instead of waiting.
 - All processes must belong to the same user as the caller.

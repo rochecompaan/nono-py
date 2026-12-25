@@ -16,8 +16,9 @@ use std::{
 };
 
 use crate::{
-    darwin::{CommandTree, Membership, SystemApi, wait_for_exit},
+    darwin::{CommandTree, DarwinApi, Membership, SystemApi, wait_for_exit},
     output::OutputReader,
+    peer::Peer,
     protocol::{
         CleanupOutcome, ExecutionRequest, ProcessIdentity, ProtocolError, SupervisorMessage,
         read_message, write_message,
@@ -73,31 +74,41 @@ pub fn execute(supervisor: &Path, mut request: ExecutionRequest) -> Result<Outpu
     let stdout = OutputReader::start(running.stdout).map_err(failed)?;
     let stderr = OutputReader::start(running.stderr).map_err(failed)?;
 
-    let result = converse(running.control, &request);
+    let result = converse(running.control, running.process.0, &request);
     drop(running.process);
 
     let deadline = Instant::now() + OUTPUT_DEADLINE;
     let stdout = stdout.finish(deadline);
     let stderr = stderr.finish(deadline);
-    let exit_code = result?;
-    if !stdout.complete || !stderr.complete {
-        return Err(ClientError(format!(
+    let incomplete = (!stdout.complete || !stderr.complete).then(|| {
+        format!(
             "incomplete output: a process that is not part of the command may still hold \
              its output open (captured {} bytes of stdout and {} bytes of stderr)",
             stdout.data.len(),
             stderr.data.len()
-        )));
+        )
+    });
+    match (result, incomplete) {
+        (Ok(exit_code), None) => Ok(Output {
+            exit_code,
+            stdout: stdout.data,
+            stderr: stderr.data,
+        }),
+        (Ok(_), Some(incomplete)) => Err(ClientError(incomplete)),
+        (Err(error), None) => Err(error),
+        (Err(error), Some(incomplete)) => Err(ClientError(format!("{error}; {incomplete}"))),
     }
-    Ok(Output {
-        exit_code,
-        stdout: stdout.data,
-        stderr: stderr.data,
-    })
 }
 
 /// Sends the request and returns the exit code of the command. It closes the
 /// control socket in all cases, because a supervisor can wait for that.
-fn converse(mut control: UnixStream, request: &ExecutionRequest) -> Result<i32, ClientError> {
+fn converse(
+    control: UnixStream,
+    supervisor: i32,
+    request: &ExecutionRequest,
+) -> Result<i32, ClientError> {
+    let mut control = Peer::new(control, supervisor, kill_if_stopped)
+        .map_err(|error| ClientError(format!("could not watch the supervisor: {error}")))?;
     write_message(&mut control, request)?;
     let mut started = None;
     loop {
@@ -123,6 +134,18 @@ fn converse(mut control: UnixStream, request: &ExecutionRequest) -> Result<i32, 
                 recover(request, child)
             )),
         });
+    }
+}
+
+/// A policy that permits signals to other processes lets the command suspend its
+/// supervisor, which can then enforce nothing. Its death makes the caller take over.
+fn kill_if_stopped(supervisor: i32) {
+    let stopped = SystemApi::load()
+        .and_then(|api| api.process_info(supervisor))
+        .is_ok_and(|info| info.is_some_and(|info| info.stopped));
+    if stopped {
+        // SAFETY: the supervisor is an unreaped child, so its PID cannot be reused.
+        unsafe { libc::kill(supervisor, libc::SIGKILL) };
     }
 }
 
@@ -194,6 +217,11 @@ fn spawn(supervisor: &Path) -> io::Result<Running> {
     let (control, their_control) = UnixStream::pair()?;
     let (stdout, their_stdout) = io::pipe()?;
     let (stderr, their_stderr) = io::pipe()?;
+    // Another execution duplicates descriptor 0 as its input. If it is closed, no
+    // descriptor of this execution may take its place after the lock is released.
+    let control = UnixStream::from(duplicate(control.as_raw_fd())?);
+    let stdout = io::PipeReader::from(duplicate(stdout.as_raw_fd())?);
+    let stderr = io::PipeReader::from(duplicate(stderr.as_raw_fd())?);
     let descriptors = [
         stdin,
         duplicate(their_stdout.as_raw_fd())?,

@@ -544,15 +544,16 @@ def sandboxed_exec(
         lifecycle_dir: macOS only. An existing directory, private to the current
             user and to this execution, where the supervisor writes status.json.
             Another process can read there whether cleanup succeeded after the
-            caller died. The command must not have write access to it.
+            caller died. The command must not be able to write in it or move it.
 
     Returns:
         ExecResult with stdout, stderr, and exit_code
 
     Raises:
         RuntimeError: If fork fails or command cannot be executed. On macOS also
-            if a descendant could not be stopped, if the output is incomplete, or
-            before macOS 14
+            if a descendant could not be stopped, if the output is incomplete, if
+            status.json exists or is not protected by the sandbox, or before
+            macOS 14
         ValueError: If command is empty, timeout is negative or not finite,
             max_processes/max_cpu_seconds/max_open_files is zero, uid/gid is zero
             or set on an unsupported platform, lifecycle_dir is set on Linux or is

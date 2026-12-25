@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +18,26 @@ pub struct CommandTree<'a, A> {
     root: ProcessIdentity,
     /// Members that were alive when last seen, by unique ID.
     members: BTreeMap<u64, ProcessIdentity>,
+    /// Unique IDs that cannot create a member any more: other processes, and
+    /// processes that a scan has already seen dead.
+    harmless: BTreeSet<u64>,
+    /// Listed PIDs that the last scan could not read.
+    unreadable: BTreeSet<i32>,
+}
+
+struct Scan {
+    /// Live members that were not known before.
+    found: Vec<ProcessIdentity>,
+    /// Whether every listed process was accounted for. A process that exits between
+    /// the listing and its examination can leave a child that is not in the listing.
+    conclusive: bool,
+}
+
+enum Examined {
+    Member(ProcessIdentity),
+    Harmless,
+    /// It could have been a member that forked after the listing.
+    Exited,
 }
 
 impl<'a, A: DarwinApi> CommandTree<'a, A> {
@@ -42,6 +62,14 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
                 "the command has no audit token",
             ));
         }
+        // Cleanup needs the process list, so find out now whether it works.
+        if !api.user_pids()?.contains(&root_pid) {
+            return Err(DarwinError::new(
+                "attach",
+                Some(root_pid),
+                "the command is not in the process list",
+            ));
+        }
         Ok(Self::recover(api, membership, root))
     }
 
@@ -53,6 +81,8 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
             membership,
             root,
             members: BTreeMap::from([(root.unique_id, root)]),
+            harmless: BTreeSet::new(),
+            unreadable: BTreeSet::new(),
         }
     }
 
@@ -86,19 +116,26 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
             // it, so only a scan without live members can prove that none remain.
             let was_empty = self.members.is_empty();
             let mut error = None;
-            let found = record(&mut error, self.scan()).unwrap_or_default();
+            let scan = record(&mut error, self.scan());
             for member in self.members.values() {
                 record(&mut error, self.signal(member, libc::SIGKILL));
             }
             reap();
             record(&mut error, self.forget_dead());
 
-            if was_empty && found.is_empty() && error.is_none() {
+            let clean = scan.is_some_and(|scan| scan.found.is_empty() && scan.conclusive);
+            if was_empty && clean && error.is_none() {
                 return Ok(CleanupOutcome::Complete);
             }
             if Instant::now() >= deadline {
                 return match error {
                     Some(error) => Err(error),
+                    None if self.members.is_empty() => Err(DarwinError::new(
+                        "cleanup",
+                        None,
+                        "processes kept exiting during each check, so a process of the \
+                         command may remain",
+                    )),
                     None => Ok(CleanupOutcome::Incomplete {
                         remaining: self.members.values().map(|member| member.pid).collect(),
                     }),
@@ -120,42 +157,73 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
             if Instant::now() >= deadline {
                 return;
             }
-            stopping = self.scan().unwrap_or_default();
+            stopping = self.scan().map(|scan| scan.found).unwrap_or_default();
         }
     }
 
-    /// Adds and returns the live members that are not known yet. One process that
-    /// cannot be examined does not hide the others.
-    fn scan(&mut self) -> Result<Vec<ProcessIdentity>, DarwinError> {
+    /// Adds the live members that are not known yet. One process that cannot be
+    /// examined does not hide the others.
+    fn scan(&mut self) -> Result<Scan, DarwinError> {
         let mut error = None;
-        let mut found = Vec::new();
+        let mut scan = Scan {
+            found: Vec::new(),
+            conclusive: true,
+        };
+        let mut unreadable = BTreeSet::new();
         for pid in self.api.user_pids()? {
-            if let Some(Some(member)) = record(&mut error, self.examine(pid)) {
-                self.members.insert(member.unique_id, member);
-                found.push(member);
+            match record(&mut error, self.examine(pid, &mut unreadable)) {
+                Some(Examined::Member(member)) => {
+                    self.members.insert(member.unique_id, member);
+                    scan.found.push(member);
+                }
+                Some(Examined::Harmless) => {}
+                Some(Examined::Exited) | None => scan.conclusive = false,
             }
         }
+        self.unreadable = unreadable;
         match error {
             // New members must reach the caller, and the next pass repeats the error.
-            Some(error) if found.is_empty() => Err(error),
-            _ => Ok(found),
+            Some(error) if scan.found.is_empty() => Err(error),
+            _ => Ok(scan),
         }
     }
 
-    fn examine(&self, pid: i32) -> Result<Option<ProcessIdentity>, DarwinError> {
-        let live = |info: Option<super::ProcessInfo>| {
-            info.filter(|info| !info.zombie).map(|info| info.identity)
+    fn examine(
+        &mut self,
+        pid: i32,
+        unreadable: &mut BTreeSet<i32>,
+    ) -> Result<Examined, DarwinError> {
+        let Some(before) = self.api.process_info(pid)? else {
+            unreadable.insert(pid);
+            // A PID that is listed again was not free: the process was already
+            // exiting, or this user cannot inspect it. Neither can add a member.
+            return Ok(if self.unreadable.contains(&pid) {
+                Examined::Harmless
+            } else {
+                Examined::Exited
+            });
         };
-        let Some(before) = live(self.api.process_info(pid)?) else {
-            return Ok(None);
-        };
-        if self.members.contains_key(&before.unique_id)
-            || !self.membership.contains(self.api, pid)?
-        {
-            return Ok(None);
+        let id = before.identity.unique_id;
+        if self.harmless.contains(&id) || self.members.contains_key(&id) {
+            return Ok(Examined::Harmless);
         }
-        // The answer belongs to `before` only if the PID was not reused meanwhile.
-        Ok(live(self.api.process_info(pid)?).filter(|after| *after == before))
+        if before.zombie {
+            // From the next listing on, it is known that it could not fork.
+            self.harmless.insert(id);
+            return Ok(Examined::Exited);
+        }
+        let member = self.membership.contains(self.api, pid)?;
+        // The answer belongs to `before` only if it is still alive.
+        let after = self.api.process_info(pid)?;
+        if after.is_none_or(|after| after.zombie || after.identity != before.identity) {
+            return Ok(Examined::Exited);
+        }
+        if member {
+            return Ok(Examined::Member(before.identity));
+        }
+        // A process never enters the sandbox of a command that is already running.
+        self.harmless.insert(id);
+        Ok(Examined::Harmless)
     }
 
     fn signal(&self, member: &ProcessIdentity, signal: i32) -> Result<(), DarwinError> {
@@ -214,6 +282,8 @@ fn record<T>(slot: &mut Option<DarwinError>, result: Result<T, DarwinError>) -> 
 
 #[cfg(test)]
 mod tests {
+    use std::{cell::Cell, rc::Rc};
+
     use super::super::fake::{Call, FakeApi, Sandbox};
     use super::*;
 
@@ -275,11 +345,107 @@ mod tests {
     fn a_member_that_appears_after_the_freeze_is_killed() {
         let api = FakeApi::default();
         let root = api.spawn(member());
-        api.after(Call::UserPids, 2, |api| {
+        api.after(Call::UserPids, 3, |api| {
             api.spawn(member());
         });
         assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
         assert_eq!(live(&api), [0; 0]);
+    }
+
+    /// Replaces the member `old` with a new one that no earlier listing contains.
+    fn hand_over(api: &FakeApi, old: i32, reaped: bool) -> i32 {
+        let successor = api.spawn(member());
+        if reaped {
+            api.processes.borrow_mut().remove(&old);
+        } else {
+            api.change(old, |p| p.info.zombie = true);
+        }
+        successor
+    }
+
+    #[test]
+    fn a_member_that_hands_over_during_a_scan_is_not_missed() {
+        // The relay starts after the freeze, and then hands over behind each of the
+        // next listings, so that every scan sees only a dead process.
+        for reaped in [false, true] {
+            let api = FakeApi::default();
+            let root = api.spawn(member());
+            let relay = Rc::new(Cell::new(0));
+            let start = Rc::clone(&relay);
+            api.after(Call::UserPids, 3, move |api| start.set(api.spawn(member())));
+            for listing in 4..=8 {
+                let relay = Rc::clone(&relay);
+                api.after(Call::UserPids, listing, move |api| {
+                    let old = relay.get();
+                    if api
+                        .processes
+                        .borrow()
+                        .get(&old)
+                        .is_some_and(|p| !p.info.zombie)
+                    {
+                        relay.set(hand_over(api, old, reaped));
+                    }
+                });
+            }
+            assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+            assert_eq!(live(&api), [0; 0], "reaped: {reaped}");
+            assert_ne!(relay.get(), 0);
+        }
+    }
+
+    #[test]
+    fn a_check_that_never_settles_is_an_error() {
+        let api = FakeApi::default();
+        let root = api.spawn(member());
+        api.exits_after_each_listing.set(true);
+        let error = cleanup(&api, root).unwrap_err();
+        assert!(error.to_string().contains("may remain"), "{error}");
+    }
+
+    #[test]
+    fn an_old_zombie_does_not_prevent_success() {
+        let api = FakeApi::default();
+        let zombie = api.spawn(Sandbox::None);
+        api.change(zombie, |p| p.info.zombie = true);
+        let root = api.spawn(member());
+        assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+    }
+
+    #[test]
+    fn a_pid_that_is_reused_during_discovery_is_not_adopted() {
+        let api = FakeApi::default();
+        let root = api.spawn(member());
+        let child = api.spawn(member());
+        api.after(Call::SandboxDenies, 4, move |api| {
+            api.spawn_at(child, Sandbox::None);
+        });
+        assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+        assert_eq!(live(&api), [child]);
+        assert_eq!(api.processes.borrow()[&child].signals, [0; 0]);
+    }
+
+    #[test]
+    fn the_second_attempt_can_succeed() {
+        let api = FakeApi::default();
+        let root = api.spawn(member());
+        let child = api.spawn(member());
+        api.change(child, |p| p.kills_ignored = u32::MAX);
+        let started = Instant::now();
+        let outcome = attach(&api, root).cleanup(ATTEMPT, &mut || {
+            if started.elapsed() > ATTEMPT {
+                api.change(child, |p| p.kills_ignored = 0);
+            }
+        });
+        assert_eq!(outcome, Ok(CleanupOutcome::Complete));
+        assert!(started.elapsed() > ATTEMPT);
+    }
+
+    #[test]
+    fn attach_requires_a_working_process_list() {
+        let api = FakeApi::default();
+        let root = api.spawn(member());
+        api.listing_fails.set(true);
+        assert!(CommandTree::attach(&api, Membership::new(ID), root).is_err());
     }
 
     #[test]

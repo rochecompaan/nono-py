@@ -9,6 +9,7 @@ use crate::protocol::ProcessIdentity;
 const PROC_UID_ONLY: u32 = 4;
 const PROC_PIDT_BSDINFOWITHUNIQID: c_int = 18;
 const INCLUDE_ZOMBIES: u64 = 1;
+const SSTOP: u32 = 4;
 const SZOMB: u32 = 5;
 const TASK_AUDIT_TOKEN: u32 = 15;
 const KERN_SUCCESS: c_int = 0;
@@ -157,6 +158,7 @@ impl DarwinApi for SystemApi {
             },
             parent_unique_id: raw.unique.parent_unique_id,
             zombie: raw.bsd.pbi_status == SZOMB,
+            stopped: raw.bsd.pbi_status == SSTOP,
         }))
     }
 
@@ -215,6 +217,7 @@ impl DarwinApi for SystemApi {
                 SANDBOX_FILTER_PATH,
                 path,
             ),
+            SandboxQuery::FileRemove(path) => (&[c"file-write-unlink"], SANDBOX_FILTER_PATH, path),
         };
         let value = CString::new(value)
             .map_err(|error| DarwinError::new("sandbox_check", Some(pid), error.to_string()))?;

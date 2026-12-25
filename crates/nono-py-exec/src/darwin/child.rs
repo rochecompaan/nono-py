@@ -3,7 +3,7 @@ use std::{
     fmt,
     fs::File,
     io::{self, ErrorKind, PipeReader, PipeWriter, Read, Write},
-    os::fd::{AsRawFd, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd, RawFd},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
 };
@@ -51,7 +51,7 @@ impl From<ProtocolError> for SupervisorError {
 
 /// A sandboxed child that waits for permission to execute the command.
 ///
-/// Dropping it closes the gate, and the child exits without executing anything.
+/// Dropping it kills the child, which has not executed anything.
 #[derive(Debug)]
 pub struct GatedChild {
     pid: i32,
@@ -61,9 +61,13 @@ pub struct GatedChild {
 impl GatedChild {
     /// Forks, and returns after the child applied its sandbox. The calling process
     /// must have only one thread, because the child allocates memory.
+    ///
+    /// `wait` returns when its descriptor is readable. An error from it stops the
+    /// child, so it can give up when the setup takes too long.
     pub fn prepare(
         request: &ExecutionRequest,
         membership: &Membership,
+        wait: impl FnOnce(RawFd) -> Result<(), SupervisorError>,
     ) -> Result<Self, SupervisorError> {
         let command = PreparedCommand::new(request, membership)?;
         let (mut ready, ready_writer) = io::pipe()?;
@@ -88,6 +92,7 @@ impl GatedChild {
             gate: Some(gate),
         };
 
+        wait(ready.as_raw_fd())?;
         if ready.read_exact(&mut [0]).is_err() {
             let mut child = child;
             child.gate = None;
@@ -120,6 +125,9 @@ impl GatedChild {
 impl Drop for GatedChild {
     fn drop(&mut self) {
         if let Some(gate) = self.gate.take() {
+            // The child can be blocked in its setup, where it does not see the gate.
+            // SAFETY: the PID is an unreaped child, so it cannot be reused.
+            unsafe { libc::kill(self.pid, libc::SIGKILL) };
             drop(gate);
             let _ = wait_for_exit(self.pid);
         }

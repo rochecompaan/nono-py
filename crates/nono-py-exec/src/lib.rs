@@ -6,6 +6,8 @@ pub mod client;
 pub mod darwin;
 pub mod lifecycle;
 mod output;
+#[cfg(target_os = "macos")]
+mod peer;
 pub mod protocol;
 #[cfg(target_os = "macos")]
 pub mod supervisor;

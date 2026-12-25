@@ -38,9 +38,14 @@ fn exit_codes_match_the_command() {
 }
 
 #[test]
-fn streams_carry_data_and_reach_eof_before_the_supervisor_exits() {
+fn streams_carry_data_and_reach_eof_before_the_command_exits() {
     let dir = TempDir::new("streams");
-    let mut supervisor = Supervisor::start(&shell("cat; printf err >&2", &dir.0));
+    let go = dir.path("go");
+    let script = format!(
+        "cat; printf err >&2; exec >&- 2>&-; while [ ! -e {} ]; do sleep 0.05; done",
+        go.display()
+    );
+    let mut supervisor = Supervisor::start(&shell(&script, &dir.0));
     let mut stdin = supervisor.process.stdin.take().unwrap();
     stdin.write_all(b"input").unwrap();
     drop(stdin);
@@ -59,6 +64,9 @@ fn streams_carry_data_and_reach_eof_before_the_supervisor_exits() {
         .read_to_string(&mut err)
         .unwrap();
     assert_eq!((out.as_str(), err.as_str()), ("input", "err"));
+    // The command still waits, so the EOF did not come from an exit. If the
+    // supervisor held a copy, the reads would end only at the command's timeout.
+    std::fs::write(go, "").unwrap();
     assert_eq!(finish(&mut supervisor), 0);
 }
 

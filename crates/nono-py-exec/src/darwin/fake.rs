@@ -34,6 +34,7 @@ pub enum Call {
     UserPids,
     AuditToken,
     Signal,
+    SandboxDenies,
 }
 
 type Hook = Box<dyn FnOnce(&FakeApi)>;
@@ -44,6 +45,9 @@ pub struct FakeApi {
     pub delivered: RefCell<Vec<(u64, i32)>>,
     after: RefCell<Vec<(Call, u32, Hook)>>,
     next: Cell<u32>,
+    pub listing_fails: Cell<bool>,
+    /// Each listing contains one more process that is gone when it is examined.
+    pub exits_after_each_listing: Cell<bool>,
 }
 
 impl Default for FakeApi {
@@ -53,6 +57,8 @@ impl Default for FakeApi {
             delivered: RefCell::default(),
             after: RefCell::default(),
             next: Cell::new(100),
+            listing_fails: Cell::new(false),
+            exits_after_each_listing: Cell::new(false),
         }
     }
 }
@@ -82,6 +88,7 @@ impl FakeApi {
                 },
                 parent_unique_id: 1,
                 zombie: false,
+                stopped: false,
             },
             version: self.number(),
             sandbox,
@@ -128,7 +135,13 @@ impl FakeApi {
 
 impl DarwinApi for FakeApi {
     fn user_pids(&self) -> Result<Vec<i32>, DarwinError> {
-        let pids = self.processes.borrow().keys().copied().collect();
+        if self.listing_fails.get() {
+            return Err(DarwinError::new("proc_listpids", None, "injected"));
+        }
+        let mut pids: Vec<i32> = self.processes.borrow().keys().copied().collect();
+        if self.exits_after_each_listing.get() {
+            pids.push(self.number() as i32);
+        }
         let forking: Vec<(Sandbox, u32)> = self
             .processes
             .borrow_mut()
@@ -191,7 +204,7 @@ impl DarwinApi for FakeApi {
         pid: i32,
         query: SandboxQuery<'_>,
     ) -> Result<Option<bool>, DarwinError> {
-        Ok(self
+        let answer = self
             .processes
             .borrow()
             .get(&pid)
@@ -201,7 +214,9 @@ impl DarwinApi for FakeApi {
                 (Sandbox::Tagged(id), SandboxQuery::MachLookup(name)) => {
                     name.contains(id.as_str()) && name.ends_with(".tag")
                 }
-                (Sandbox::Tagged(_), SandboxQuery::FileChange(_)) => true,
-            }))
+                (Sandbox::Tagged(_), _) => true,
+            });
+        self.finish(Call::SandboxDenies);
+        Ok(answer)
     }
 }

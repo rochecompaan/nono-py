@@ -3,15 +3,14 @@
 //! It never starts a thread, because it forks the command.
 
 use std::{
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io,
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsRawFd, FromRawFd, RawFd},
         unix::net::UnixStream,
     },
     path::Path,
     process::ExitCode,
-    ptr,
     time::{Duration, Instant},
 };
 
@@ -20,15 +19,16 @@ use crate::{
         CommandTree, DarwinApi, DarwinError, GatedChild, Membership, SandboxQuery, SupervisorError,
         SystemApi, exit_code, wait_for_exit,
     },
-    lifecycle::{LifecycleError, LifecycleState, LifecycleWriter, STATUS_FILE},
+    lifecycle::{LifecycleError, LifecycleState, LifecycleWriter, NEXT_FILE, STATUS_FILE},
+    peer::{Event, Peer},
     protocol::{CleanupOutcome, ExecutionRequest, SupervisorMessage, read_message, write_message},
 };
 
 const CONTROL_DESCRIPTOR: i32 = 3;
 const CLEANUP_ATTEMPT: Duration = Duration::from_secs(2);
 const TIMED_OUT: i32 = 124;
-/// `kevent` rejects very long timeouts.
-const LONGEST_WAIT: Duration = Duration::from_secs(3600);
+/// The child only applies limits, a directory and a sandbox.
+const SETUP_LIMIT: Duration = Duration::from_secs(30);
 
 /// Takes ownership of the control socket that the caller placed on descriptor 3.
 /// Call it at most once.
@@ -40,11 +40,16 @@ pub fn control_socket() -> Option<UnixStream> {
 }
 
 /// Runs one execution request.
-pub fn run(mut control: UnixStream) -> ExitCode {
+pub fn run(control: UnixStream) -> ExitCode {
     // An inherited SIG_IGN would make the kernel reap the command itself.
     // SAFETY: no handler is installed.
     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
 
+    // SAFETY: getppid has no preconditions.
+    let caller = unsafe { libc::getppid() };
+    let Ok(mut control) = Peer::new(control, caller, |_| {}) else {
+        return ExitCode::from(2);
+    };
     let finished = match read_message::<_, ExecutionRequest>(&mut control) {
         Ok(Some(request)) => supervise(&request, &mut control),
         Ok(None) => return ExitCode::from(2),
@@ -63,7 +68,7 @@ fn not_started(error: String) -> SupervisorMessage {
     }
 }
 
-fn supervise(request: &ExecutionRequest, control: &mut UnixStream) -> SupervisorMessage {
+fn supervise(request: &ExecutionRequest, control: &mut Peer) -> SupervisorMessage {
     let (api, mut status) = match initialize(request) {
         Ok(ready) => ready,
         Err(error) => return not_started(error.to_string()),
@@ -118,7 +123,7 @@ fn write_result(
 fn execute(
     api: &SystemApi,
     request: &ExecutionRequest,
-    control: &mut UnixStream,
+    control: &mut Peer,
     status: &mut Option<LifecycleWriter>,
 ) -> SupervisorMessage {
     match Running::start(api, request, control, status) {
@@ -137,7 +142,7 @@ fn execute(
 struct Running<'a> {
     tree: CommandTree<'a, SystemApi>,
     child: DirectChild,
-    events: Events,
+    caller: &'a Peer,
     deadline: Option<Instant>,
 }
 
@@ -152,22 +157,18 @@ impl<'a> Running<'a> {
     fn start(
         api: &'a SystemApi,
         request: &ExecutionRequest,
-        control: &mut UnixStream,
+        control: &'a mut Peer,
         status: &mut Option<LifecycleWriter>,
     ) -> Result<Self, SupervisorError> {
         let membership = Membership::new(&request.execution_id);
-        let gated = GatedChild::prepare(request, &membership)?;
+        let gated =
+            GatedChild::prepare(request, &membership, |ready| wait_for_setup(control, ready))?;
         release_streams()?;
         let tree = CommandTree::attach(api, membership, gated.pid())?;
-        if let Some(dir) = &request.lifecycle_dir {
-            check_status_is_protected(api, gated.pid(), dir)?;
+        if let Some(writer) = status {
+            check_status_is_protected(api, gated.pid(), writer.dir())?;
         }
-        let events = Events::watch(request.caller_pid, gated.pid(), control)?;
-        // The caller can exit before the watch exists, and its PID can be reused.
-        // SAFETY: getppid has no preconditions.
-        if unsafe { libc::getppid() } != request.caller_pid {
-            return Err(SupervisorError::Failed("the caller has exited".into()));
-        }
+        control.watch_exit(gated.pid())?;
         write_message(control, &SupervisorMessage::Started { child: tree.root() })?;
         if let Some(writer) = status {
             writer.write(LifecycleState::Running, Some(tree.root()), None)?;
@@ -177,15 +178,25 @@ impl<'a> Running<'a> {
             pid: gated.pid(),
             exit: None,
         };
+        let deadline = request.deadline()?;
+        // This is the last check: the command starts when the gate opens, and from
+        // then on a caller that exits causes a cleanup.
+        // SAFETY: getppid has no preconditions.
+        let is_child = unsafe { libc::getppid() } == request.caller_pid;
+        match control.wait(&[control.socket()], Some(Duration::ZERO))? {
+            None if is_child => {}
+            Some(Event::ChildExited) => {
+                return Err(SupervisorError::Failed(
+                    "the command was killed before it started".into(),
+                ));
+            }
+            _ => return Err(caller_exited()),
+        }
         gated.open()?;
-        let deadline = request
-            .timeout_secs
-            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
-            .and_then(|timeout| Instant::now().checked_add(timeout));
         Ok(Self {
             tree,
             child,
-            events,
+            caller: control,
             deadline,
         })
     }
@@ -234,8 +245,9 @@ impl<'a> Running<'a> {
             if remaining == Some(Duration::ZERO) {
                 return Ok(End::TimedOut);
             }
-            match self.events.next(remaining)? {
-                Some(Event::CallerLost) => return Ok(End::CallerLost),
+            // The caller sends nothing after the request, so a readable socket is EOF.
+            match self.caller.wait(&[self.caller.socket()], remaining)? {
+                Some(Event::PeerExited | Event::Ready(_)) => return Ok(End::CallerLost),
                 // The kernel reports the exit shortly before the child can be
                 // reaped, so this wait is short but necessary.
                 Some(Event::ChildExited) => {
@@ -250,19 +262,54 @@ impl<'a> Running<'a> {
     }
 }
 
-/// The command must not be able to report its own cleanup.
-fn check_status_is_protected(api: &SystemApi, pid: i32, dir: &Path) -> Result<(), SupervisorError> {
-    // Seatbelt compares resolved paths. The file exists since the claim.
-    let path = dir.canonicalize()?.join(STATUS_FILE);
-    let path = path.to_str().ok_or_else(|| {
-        SupervisorError::Failed("lifecycle_dir must be a valid UTF-8 path".into())
-    })?;
-    if api.sandbox_denies(pid, SandboxQuery::FileChange(path))? == Some(true) {
-        return Ok(());
+fn caller_exited() -> SupervisorError {
+    SupervisorError::Failed("the caller has exited".into())
+}
+
+fn wait_for_setup(caller: &Peer, ready: RawFd) -> Result<(), SupervisorError> {
+    let deadline = Instant::now() + SETUP_LIMIT;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match caller.wait(&[ready, caller.socket()], Some(remaining))? {
+            Some(Event::Ready(fd)) if fd == ready => return Ok(()),
+            Some(_) => return Err(caller_exited()),
+            None if remaining.is_zero() => {
+                return Err(SupervisorError::Failed(
+                    "the command setup did not finish".into(),
+                ));
+            }
+            None => {}
+        }
     }
-    Err(SupervisorError::Failed(format!(
-        "the sandbox lets the command change {path}"
-    )))
+}
+
+/// The command must not be able to report its own cleanup: it must not change the
+/// status, or the file that replaces it, or move the directory that contains them.
+fn check_status_is_protected(api: &SystemApi, pid: i32, dir: &Path) -> Result<(), SupervisorError> {
+    let check = |path: &Path, query: fn(&str) -> SandboxQuery<'_>| {
+        let name = path.to_str().ok_or_else(|| {
+            SupervisorError::Failed("lifecycle_dir must be a valid UTF-8 path".into())
+        })?;
+        if api.sandbox_denies(pid, query(name))? == Some(true) {
+            return Ok(());
+        }
+        Err(SupervisorError::Failed(format!(
+            "the sandbox lets the command change {name}"
+        )))
+    };
+    check(&dir.join(STATUS_FILE), |path| {
+        SandboxQuery::FileChange(path)
+    })?;
+    // The query needs an existing file. The command cannot run yet.
+    let next = dir.join(NEXT_FILE);
+    File::create_new(&next)?;
+    let result = check(&next, |path| SandboxQuery::FileChange(path));
+    std::fs::remove_file(&next)?;
+    result?;
+    for directory in dir.ancestors().filter(|path| path.parent().is_some()) {
+        check(directory, |path| SandboxQuery::FileRemove(path))?;
+    }
+    Ok(())
 }
 
 struct DirectChild {
@@ -296,106 +343,6 @@ fn release_streams() -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-enum Event {
-    ChildExited,
-    CallerLost,
-}
-
-struct Events {
-    queue: OwnedFd,
-    child: usize,
-}
-
-impl Events {
-    fn watch(caller: i32, child: i32, control: &UnixStream) -> io::Result<Self> {
-        // SAFETY: kqueue returns a new descriptor or -1.
-        let queue = unsafe { libc::kqueue() };
-        if queue < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let events = Self {
-            // SAFETY: the descriptor is new and has no other owner.
-            queue: unsafe { OwnedFd::from_raw_fd(queue) },
-            child: child as usize,
-        };
-        events.add(caller as usize, libc::EVFILT_PROC, libc::NOTE_EXIT)?;
-        events.add(child as usize, libc::EVFILT_PROC, libc::NOTE_EXIT)?;
-        // The caller sends nothing after the request, so this reports only EOF.
-        events.add(control.as_raw_fd() as usize, libc::EVFILT_READ, 0)?;
-        Ok(events)
-    }
-
-    fn add(&self, ident: usize, filter: i16, fflags: u32) -> io::Result<()> {
-        let change = libc::kevent {
-            ident,
-            filter,
-            flags: libc::EV_ADD,
-            fflags,
-            data: 0,
-            udata: ptr::null_mut(),
-        };
-        // SAFETY: the change is valid, and there is no event buffer.
-        let result = unsafe {
-            libc::kevent(
-                self.queue.as_raw_fd(),
-                &change,
-                1,
-                ptr::null_mut(),
-                0,
-                ptr::null(),
-            )
-        };
-        if result < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    /// Returns `None` after `timeout`, or earlier.
-    fn next(&self, timeout: Option<Duration>) -> io::Result<Option<Event>> {
-        let timeout = timeout.unwrap_or(LONGEST_WAIT).min(LONGEST_WAIT);
-        let timeout = libc::timespec {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_nsec: timeout.subsec_nanos().into(),
-        };
-        let mut event = libc::kevent {
-            ident: 0,
-            filter: 0,
-            flags: 0,
-            fflags: 0,
-            data: 0,
-            udata: ptr::null_mut(),
-        };
-        // SAFETY: the buffer has room for one event.
-        let count = unsafe {
-            libc::kevent(
-                self.queue.as_raw_fd(),
-                ptr::null(),
-                0,
-                &mut event,
-                1,
-                &timeout,
-            )
-        };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            return match error.kind() {
-                io::ErrorKind::Interrupted => Ok(None),
-                _ => Err(error),
-            };
-        }
-        if count == 0 {
-            return Ok(None);
-        }
-        let (ident, filter) = (event.ident, event.filter);
-        if filter == libc::EVFILT_PROC && ident == self.child {
-            Ok(Some(Event::ChildExited))
-        } else {
-            Ok(Some(Event::CallerLost))
-        }
-    }
 }
 
 impl From<DarwinError> for SupervisorError {

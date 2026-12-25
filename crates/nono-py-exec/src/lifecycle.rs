@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::protocol::ProcessIdentity;
 
 pub const STATUS_FILE: &str = "status.json";
+/// Each update is written here and then renamed to [`STATUS_FILE`].
+pub const NEXT_FILE: &str = ".status.json.next";
 const STATUS_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,8 +98,11 @@ impl LifecycleWriter {
         supervisor: ProcessIdentity,
     ) -> Result<Self, LifecycleError> {
         check_directory(dir)?;
+        let resolved = dir
+            .canonicalize()
+            .map_err(|error| LifecycleError::Io(dir.into(), error))?;
         let writer = Self {
-            dir: dir.into(),
+            dir: resolved,
             status: LifecycleStatus {
                 version: STATUS_VERSION,
                 execution_id: execution_id.into(),
@@ -108,12 +113,21 @@ impl LifecycleWriter {
             },
         };
         // Linking a complete file never shows a partial document to a reader.
-        writer.publish(|temporary, target| {
+        // Another supervisor can attempt the same claim, so the name must be unique.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temporary = format!(".{STATUS_FILE}.{}.{number}", std::process::id());
+        writer.publish(&temporary, |temporary, target| {
             let linked = fs::hard_link(temporary, target);
             let _ = fs::remove_file(temporary);
             linked
         })?;
         Ok(writer)
+    }
+
+    /// The resolved directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Replaces the status. `None` keeps the child from an earlier call.
@@ -126,20 +140,16 @@ impl LifecycleWriter {
         self.status.state = state;
         self.status.child = child.or(self.status.child);
         self.status.error = error.map(Into::into);
-        self.publish(|temporary, target| fs::rename(temporary, target))
+        self.publish(NEXT_FILE, |temporary, target| fs::rename(temporary, target))
     }
 
     fn publish(
         &self,
+        temporary: &str,
         place: impl FnOnce(&Path, &Path) -> io::Result<()>,
     ) -> Result<(), LifecycleError> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
         let target = self.dir.join(STATUS_FILE);
-        let temporary = self.dir.join(format!(
-            ".{STATUS_FILE}.{}.{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
+        let temporary = self.dir.join(temporary);
         let write = || {
             let document = serde_json::to_vec(&self.status)?;
             let mut file = fs::OpenOptions::new()

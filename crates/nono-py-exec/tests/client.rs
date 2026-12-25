@@ -3,9 +3,17 @@
 
 mod common;
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command, thread};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, Instant},
+};
 
-use common::{TempDir, request, shell, wait_for};
+use common::{TempDir, change_policy, request, shell, wait_for};
+use nono::SignalMode;
 use nono_py_exec::{
     client::execute,
     darwin::{DarwinApi, SystemApi},
@@ -15,6 +23,14 @@ const SUPERVISOR: &str = env!("CARGO_BIN_EXE_nono-py-supervisor");
 
 fn supervisor() -> &'static Path {
     Path::new(SUPERVISOR)
+}
+
+/// A replacement for the supervisor.
+fn fake_supervisor(dir: &TempDir, script: &str) -> PathBuf {
+    let path = dir.path("supervisor");
+    fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    path
 }
 
 fn is_alive(pid: i32) -> bool {
@@ -66,12 +82,8 @@ fn a_request_that_is_too_large_is_an_error() {
 #[test]
 fn the_supervisor_gets_only_home_from_the_environment() {
     let dir = TempDir::new("client-environment");
-    // This replacement for the supervisor writes its environment and exits.
-    let fake = dir.path("supervisor");
     let out = dir.path("environment");
-    let script = format!("#!/bin/sh\n/usr/bin/env > {}\n", out.display());
-    fs::write(&fake, script).unwrap();
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).unwrap();
+    let fake = fake_supervisor(&dir, &format!("/usr/bin/env > {}", out.display()));
     assert!(execute(&fake, shell("true", &dir.0)).is_err());
     let environment = fs::read_to_string(out).unwrap();
     let names = environment
@@ -82,6 +94,61 @@ fn the_supervisor_gets_only_home_from_the_environment() {
         .filter(|name| !["HOME", "PWD", "SHLVL", "_"].contains(name))
         .collect();
     assert!(unexpected.is_empty(), "{unexpected:?}");
+    let home = format!("HOME={}", std::env::var("HOME").unwrap());
+    assert!(environment.lines().any(|line| line == home));
+}
+
+#[test]
+fn a_dead_supervisor_is_noticed_when_another_process_holds_its_socket() {
+    let dir = TempDir::new("client-held");
+    // The background process keeps descriptor 3, but not the output.
+    let fake = fake_supervisor(&dir, "/bin/sleep 15 >/dev/null 2>&1 &");
+    let started = Instant::now();
+    // The request does not fit into the socket, so the client also has to notice
+    // the exit while it writes.
+    for argument in ["x".to_string(), "x".repeat(500_000)] {
+        assert!(execute(&fake, request("/bin/echo", &[&argument], &dir.0)).is_err());
+    }
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn an_output_that_stays_open_is_reported_with_the_other_error() {
+    let dir = TempDir::new("client-incomplete");
+    let message = br#"{"finished":{"exit_code":null,"cleanup":{"incomplete":{"remaining":[7]}},"error":null}}"#;
+    let reply = dir.path("reply");
+    let length = (message.len() as u32).to_be_bytes();
+    fs::write(&reply, [length.as_slice(), message].concat()).unwrap();
+    // Reading one byte waits until the client has sent its request.
+    let script = format!(
+        "/bin/sleep 15 3>&- &\nprintf kept\nhead -c 1 <&3 >/dev/null\ncat {} >&3\ncat <&3 >/dev/null",
+        reply.display()
+    );
+    let fake = fake_supervisor(&dir, &script);
+    let started = Instant::now();
+    let error = execute(&fake, shell("true", &dir.0)).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("[7] remain"), "{error}");
+    assert!(error.contains("captured 4 bytes of stdout"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
+fn a_command_that_suspends_its_supervisor_is_stopped() {
+    let dir = TempDir::new("client-suspended");
+    let pid = dir.path("pid");
+    let script = format!("echo $$ > {}; kill -STOP $PPID; sleep 60", pid.display());
+    let mut request = shell(&script, &dir.0);
+    request.timeout_secs = None;
+    change_policy(&mut request, |caps| {
+        caps.set_signal_mode(SignalMode::AllowAll)
+    });
+    let started = Instant::now();
+    let error = execute(supervisor(), request).unwrap_err().to_string();
+    assert!(error.contains("were stopped"), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(20));
+    let pid = fs::read_to_string(pid).unwrap().trim().parse().unwrap();
+    assert!(!is_alive(pid));
 }
 
 #[test]
@@ -126,6 +193,14 @@ fn closed_input_process() {
     let dir = TempDir::new("client-stdin");
     // SAFETY: nothing else in this process uses standard input.
     unsafe { libc::close(0) };
-    let output = execute(supervisor(), shell("cat; echo done", &dir.0)).unwrap();
-    assert_eq!(output.stdout, b"done\n");
+    let ready = dir.path("ready");
+    let script = format!("touch {}; cat; sleep 2; echo first", ready.display());
+    let request = shell(&script, &dir.0);
+    let first = thread::spawn(move || execute(supervisor(), request).unwrap());
+    wait_for("the first command", || ready.exists());
+    // The second command must not receive a descriptor of the first as its input.
+    let second = execute(supervisor(), shell("cat; echo second", &dir.0)).unwrap();
+    assert!(!first.is_finished(), "the commands did not overlap");
+    assert_eq!(second.stdout, b"second\n");
+    assert_eq!(first.join().unwrap().stdout, b"first\n");
 }

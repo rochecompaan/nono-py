@@ -44,7 +44,7 @@ uv run ty check python/                     # Type check (ty)
 
 ### macOS Command Supervisor
 
-On macOS, `sandboxed_exec()` does not fork the Python process. `src/darwin_exec.rs` sends a request to `nono-py-supervisor`, a separate executable from the `crates/nono-py-exec` crate. The supervisor forks the command, applies Seatbelt, and stops every descendant on exit, timeout, or caller death. It must never start a thread, because it forks. Linux keeps the fork path in `src/sandboxed_exec.rs`.
+On macOS, `sandboxed_exec()` does not fork the Python process. `src/darwin_exec.rs` sends a request to `nono-py-supervisor`, a separate executable from the `crates/nono-py-exec` crate. The supervisor forks the command, applies Seatbelt, and stops the descendants on exit, timeout, or caller death. It reports a failure when it cannot confirm that none remain. It must never start a thread, because it forks. Linux keeps the fork path in `src/sandboxed_exec.rs`.
 
 `build.rs` builds the supervisor into `OUT_DIR` on macOS, and maturin copies it to `nono_py/_bin/`. The design is in `docs/specs/2026-12-24-macos-command-lifecycle-design.md`.
 

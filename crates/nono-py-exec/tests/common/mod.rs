@@ -84,6 +84,15 @@ pub fn request(program: &str, arguments: &[&str], writable: &Path) -> ExecutionR
     }
 }
 
+/// Changes the policy of a request.
+pub fn change_policy(
+    request: &mut ExecutionRequest,
+    change: impl FnOnce(CapabilitySet) -> CapabilitySet,
+) {
+    let caps = request.capabilities.clone().into_caps().unwrap();
+    request.capabilities = CapabilityData::from_caps(&change(caps));
+}
+
 /// Tests run in parallel, and cleanup stops every process with the same ID.
 fn unique_id() -> String {
     static NEXT: AtomicU32 = AtomicU32::new(0);

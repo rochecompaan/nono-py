@@ -242,8 +242,9 @@ The request contains the capability data, command, working directory, sanitized
 environment, resource limits, timeout, caller PID, an execution identifier, and
 the optional lifecycle directory. It uses a versioned schema with explicit
 rejection of unsupported versions. A request is at most 8 MiB. Arguments,
-environment values, and paths are bytes, not UTF-8 text, because macOS accepts
-values that are not valid UTF-8.
+environment values, the program, and the working directory are bytes, not UTF-8
+text, because macOS accepts values that are not valid UTF-8. The lifecycle
+directory and the paths in the capability data must be valid UTF-8.
 
 The request must not contain Python objects, executable Python code, unrelated
 environment values, or unrelated file descriptors. It has no UID, GID, or
@@ -270,6 +271,9 @@ Messages on the control socket are length-prefixed JSON. The order is fixed:
 
 The caller keeps its end open and sends nothing else. EOF on the supervisor's end
 means that the caller is gone.
+
+Each side also watches the other process with `NOTE_EXIT` from its first use of the
+socket, because an unrelated fork can hold a copy of a socket end and prevent EOF.
 
 ### Packaging
 
@@ -312,13 +316,15 @@ The gate comes after Seatbelt so that the supervisor can check the applied
 sandbox before user code runs. The supervisor then does these steps:
 
 1. Validate the child's task port, audit token, PID, unique ID, and start time.
-2. Verify that descendant discovery works for this child.
-3. Check that the caller is still alive.
-4. Send `started`, and write the `running` status when requested.
+2. Verify that descendant discovery works for this child: the process list
+   contains it, and its sandbox shows the tag.
+3. Watch the child, send `started`, and write the `running` status when requested.
+4. Check that the caller is still alive. This is the startup boundary.
 5. Open the gate. The timeout starts now.
 
 If the supervisor dies before it opens the gate, gate EOF causes the child to
-exit without running user code. The child must close its copy of the gate's write
+exit without running user code. The supervisor waits at most 30 seconds for the
+ready byte, and stops waiting when the caller exits. The child must close its copy of the gate's write
 end, or this EOF never arrives. If a step fails, the supervisor kills the child
 and returns an initialization error.
 
@@ -399,9 +405,17 @@ cleanup operation. The supervisor performs this sequence:
    finds no new member.
 3. Send `SIGKILL` to every member.
 4. Reap the direct child when it has not already been reaped.
-5. Discover again until no live member remains. A zombie is not live.
+5. Discover again until a conclusive pass finds no live member. A zombie is not
+   live.
 6. Write the terminal status when requested.
 7. Send `finished` when a caller remains.
+
+A pass lists the processes and then examines each one. A listed member can fork
+and exit before its turn, and its child is then missing from the list. A pass is
+therefore conclusive only when every listed process was still alive when it was
+examined, or was already known as dead or unrelated before the listing. Another
+pass follows an inconclusive one. If no pass is conclusive before the deadline,
+the supervisor reports `failed`.
 
 One attempt has a deadline of 2 seconds. When it expires, the supervisor makes one
 more full attempt with the same deadline. If members remain, it reports `failed`
@@ -442,7 +456,12 @@ have no write permission for group or other. The caller must not share it betwee
 executions. `sandboxed_exec` raises `ValueError` when the capability set grants
 write access to `status.json`, because the command could then write `succeeded`
 itself. The supervisor repeats this check against the
-gated child with `sandbox_check`, which also covers raw platform rules.
+gated child with `sandbox_check`, which also covers raw platform rules. The child
+must not be able to write, create, or remove `status.json` or the file that is
+renamed to it, or to remove or rename the directory or any of its parents.
+
+A command that never starts after a successful claim ends as `succeeded`, because
+the state reports the cleanup and not the command.
 
 Satyrn passes a worker-specific lifecycle directory. After it kills the worker,
 its surviving runner applies the claim rule and waits for `succeeded` or `failed`.
@@ -471,6 +490,10 @@ both successful tracked cleanup and reader shutdown.
 
 If the supervisor cannot start or initialize its required interfaces, no user
 code runs.
+
+The caller checks once per second whether the supervisor is suspended, which a
+policy with unrestricted signals permits. It then kills the supervisor and handles
+that as a supervisor failure.
 
 If the supervisor fails after `started`, the caller knows the child's identity
 and the execution identifier. It runs the same cleanup engine once in its own

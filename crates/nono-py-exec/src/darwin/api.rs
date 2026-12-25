@@ -7,6 +7,8 @@ pub struct ProcessInfo {
     pub identity: ProcessIdentity,
     pub parent_unique_id: u64,
     pub zombie: bool,
+    /// Suspended by a signal such as `SIGSTOP`.
+    pub stopped: bool,
 }
 
 /// The kernel's `audit_token_t`. It names one process image: a token becomes stale
@@ -26,6 +28,8 @@ pub enum SandboxQuery<'a> {
     /// Any way to write, create, or remove the file at this resolved path. The file
     /// must exist, because macOS reports a missing file as denied.
     FileChange(&'a str),
+    /// Removal or renaming of the file or directory at this resolved path.
+    FileRemove(&'a str),
 }
 
 /// The kernel operations that supervision needs. `None` means that the process is

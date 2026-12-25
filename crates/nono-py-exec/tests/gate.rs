@@ -36,7 +36,7 @@ mod macos {
     use super::common::{TempDir, request, wait_for};
 
     fn prepare(request: &nono_py_exec::protocol::ExecutionRequest) -> GatedChild {
-        GatedChild::prepare(request, &Membership::new(&request.execution_id)).unwrap()
+        GatedChild::prepare(request, &Membership::new(&request.execution_id), |_| Ok(())).unwrap()
     }
 
     fn wait(pid: i32) -> i32 {
@@ -139,7 +139,12 @@ mod macos {
         let dir = TempDir::new("gate-setup");
         let mut request = request("/usr/bin/true", &[], &dir.0);
         request.working_directory = Some(b"/does/not/exist".to_vec());
-        let result = GatedChild::prepare(&request, &Membership::new(&request.execution_id));
+        let result =
+            GatedChild::prepare(
+                &request,
+                &Membership::new(&request.execution_id),
+                |_| Ok(()),
+            );
         assert!(matches!(result, Err(SupervisorError::ChildExited(126))));
     }
 }
