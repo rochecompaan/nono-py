@@ -1,6 +1,6 @@
 # macOS command lifecycle for `sandboxed_exec`
 
-- Status: revised after review; descendant discovery depends on the spike below
+- Status: approved design
 - Date: 2026-12-24, revised 2026-12-25
 - Issue: [nono-py#127](https://github.com/nolabs-ai/nono-py/issues/127)
 - Related: [nono#2011](https://github.com/nolabs-ai/nono/issues/2011),
@@ -72,8 +72,7 @@ caller.
 1. This change does not provide cgroup-equivalent containment on macOS.
 2. This change does not claim to clean up work that another process starts for
    the command, such as a job submitted to `launchd`. That process is not a
-   descendant. The remaining descendant limits depend on the selected discovery
-   method and are listed in [Known limits](#known-limits).
+   descendant. All limits are listed in [Known limits](#known-limits).
 3. This change does not guarantee cleanup after the native supervisor itself
    dies. The caller reports incomplete cleanup when it detects this failure.
 4. This change does not modify Seatbelt capabilities, network policy, audit
@@ -330,12 +329,10 @@ the child, the control socket, and the timeout.
 ### Descendant discovery
 
 Polling `proc_listchildpids` misses each process that reparents between two
-scans. macOS has two sources that survive reparenting. A spike on macOS decides
-which one the implementation uses, and only one is implemented.
-
-**Method A, sandbox tag (preferred).** Every descendant inherits the Seatbelt
-sandbox and cannot remove it. The supervisor adds two rules to the profile of
-each execution, with a random identifier in both names:
+scans. The supervisor uses the sandbox itself as a membership tag instead. Every
+descendant inherits the Seatbelt sandbox and cannot remove it. The supervisor
+adds two rules to the profile of each execution, with a random identifier in both
+names:
 
 ```scheme
 (allow mach-lookup (global-name "ai.nolabs.nono-py.<id>.control"))
@@ -355,24 +352,23 @@ it for years. The supervisor verifies the tag on every child before it opens the
 gate, so a macOS release that breaks the interface causes an error and not a
 silent leak.
 
-**Method B, kernel ancestry (fallback).** `PROC_PIDUNIQIDENTIFIERINFO` returns two
-values that reparenting does not change:
+**Spike result, 2026-12-25.** A probe classified eight processes correctly in five
+runs on each of macOS 15.8.3 arm64, macOS 15.8.3 x86_64, and macOS 26.7.3 arm64
+([run](https://github.com/rochecompaan/nono-py/actions/runs/51831884886)). The
+root had exited before each check. The members were a child, a `setsid` child, a
+child that tried to replace its sandbox, a single-fork orphan, and a double-fork
+orphan. The non-members were an unsandboxed process, a process with a different
+tag, and a process with a deny-default sandbox. A nested `sandbox_init` failed.
 
-- `p_puniqueid`, the unique ID of the parent. An `exec` after reparenting
-  replaces it with the ID of the new parent.
-- `p_orig_ppidversion`, the PID version of the original parent at fork time. An
-  `exec` in the child does not change it. An `exec` in the parent gives the
-  parent a new PID version.
+GitHub no longer offers a macOS 14 runner, so macOS 14 is supported but not
+tested in CI. The check before the gate makes an incompatible system fail before
+user code runs. The probe used an allow-default profile. The supervisor tests
+cover the profile that nono generates.
 
-The supervisor scans the user's processes every 20 ms. It adopts a process when
-either value matches a tracked process, live or dead, and the process did not
-start before the root. It keeps every unique ID and every PID version that it has
-seen. This finds a single fork followed by immediate parent exit. It misses a
-descendant when an intermediate process starts and exits between two scans.
-
-**Selection rule.** Use method A when the spike passes every case on every tested
-macOS version and architecture. Otherwise use method B when its cases pass.
-Otherwise stop and review this design again. Record the result in this section.
+**Rejected alternative.** `PROC_PIDUNIQIDENTIFIERINFO` returns parent identifiers
+that survive reparenting. It found the single-fork orphan in the same probe but
+cannot link a double-fork orphan whose intermediate process was never seen, and
+it needs polling while the command runs.
 
 ### Identity and signals
 
@@ -438,7 +434,7 @@ cannot distinguish "never started" from "about to start".
 have no write permission for group or other. The caller must not share it between
 executions. `sandboxed_exec` raises `ValueError` when the capability set grants
 write access to `status.json`, because the command could then write `succeeded`
-itself. With discovery method A, the supervisor repeats this check against the
+itself. The supervisor repeats this check against the
 gated child with `sandbox_check`, which also covers raw platform rules.
 
 Satyrn passes a worker-specific lifecycle directory. After it kills the worker,
@@ -508,8 +504,9 @@ their current skips on Darwin.
 1. Work that another process starts for the command can survive. Examples are a
    `launchd` job and an application opened through Launch Services. These
    processes are not descendants.
-2. With discovery method B only, a descendant can escape when an intermediate
-   process starts and exits between two scans, as in a fast double fork.
+2. Descendant discovery depends on the private `sandbox_check` interface. If a
+   macOS release changes it, `sandboxed_exec` raises an error before user code
+   runs.
 3. If the supervisor dies after startup, a surviving caller makes one cleanup
    attempt and reports the failure. If the caller is also dead, processes can
    remain. A runner detects this from the supervisor identity in `status.json`.
@@ -519,7 +516,7 @@ their current skips on Darwin.
 5. The implementation supports only same-user processes for which the required
    task and `libproc` operations succeed. Initialization fails before user code
    runs otherwise.
-6. `sandboxed_exec` requires macOS 14 or later.
+6. `sandboxed_exec` requires macOS 14 or later. CI tests macOS 15 and later.
 
 ## Test evidence
 
@@ -554,7 +551,7 @@ behavior permits a leak.
 12. The existing full test matrix runs on Ubuntu and macOS with Python
     3.10–3.14.
 13. Descendants that double fork, and descendants of a parent that exits
-    immediately, stop when the selected discovery method covers them.
+    immediately, stop.
 14. Concurrent `sandboxed_exec` calls from several threads all return complete
     output.
 15. The command still reads the caller's standard input.
@@ -607,8 +604,7 @@ run. The same branch can then open the upstream pull request.
 - Run the supervisor in its own session.
 - Send the child's identity to the caller before user code can run.
 - Apply Seatbelt before the gate, so that the sandbox can be verified.
-- Replace child polling with a sandbox tag, or with kernel ancestry if the spike
-  rejects the tag.
+- Replace child polling with a sandbox tag, which the spike confirmed.
 - Require macOS 14 for `sandboxed_exec`.
 - Protect `status.json` from the command, and use exclusive creation to settle
   the race between a runner and a starting supervisor.

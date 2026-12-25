@@ -27,7 +27,7 @@
 
 ## Working without a local Mac
 
-Code marked **macOS** runs only on macOS. If the implementer works on Linux, those steps run in CI on `rochecompaan/nono-py`. Ask the user once for permission to push branches to that fork before Task 0. A step that needs macOS is complete only when its CI job is green. Record the run URL in the task notes.
+Code marked **macOS** runs only on macOS. If the implementer works on Linux, those steps run in CI on `rochecompaan/nono-py`. Ask the user once for permission to push the feature branch to that fork. `ci.yml` runs on `workflow_dispatch` and on pull requests to `main`, so start it with `gh workflow run ci.yml -R rochecompaan/nono-py --ref <branch>`. A step that needs macOS is complete only when its CI job is green. Record the run URL in the task notes.
 
 ## Review Focus
 
@@ -44,7 +44,7 @@ Code marked **macOS** runs only on macOS. If the implementer works on Linux, tho
 | `crates/nono-py-exec/src/protocol.rs` | Message types, framing, limits |
 | `crates/nono-py-exec/src/capability.rs` | Complete `CapabilitySet` conversion |
 | `crates/nono-py-exec/src/darwin/api.rs` | `DarwinApi` trait, system implementation, test fake |
-| `crates/nono-py-exec/src/darwin/membership.rs` | The discovery method that Task 0 selects |
+| `crates/nono-py-exec/src/darwin/membership.rs` | Sandbox tag rules and the membership check |
 | `crates/nono-py-exec/src/darwin/tree.rs` | Freeze, kill, wait |
 | `crates/nono-py-exec/src/darwin/child.rs` | Fork, gate, Seatbelt, exec |
 | `crates/nono-py-exec/src/lifecycle.rs` | `status.json` |
@@ -55,195 +55,9 @@ Code marked **macOS** runs only on macOS. If the implementer works on Linux, tho
 
 ---
 
-### Task 0: Select the descendant discovery method (macOS)
+### Task 0: Select the descendant discovery method (complete)
 
-This task produces a decision, not production code. Do not start Task 3 before it is complete. Tasks 1 and 2 do not depend on it.
-
-**Files:**
-- Create on branch `spike/macos-membership` only: `spike/membership.c`, `.github/workflows/spike.yml`
-- Modify on the feature branch: the "Descendant discovery" section of the spec
-
-**Interfaces:**
-- Produces: the decision `tag` or `ancestry`, which selects the code in Task 3.
-
-- [ ] **Step 1: Write the spike program**
-
-Create `spike/membership.c`:
-
-```c
-#include <fcntl.h>
-#include <libproc.h>
-#include <sandbox.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/wait.h>
-#include <unistd.h>
-
-#define CONTROL "ai.nolabs.nono-py.spike.control"
-#define TAG "ai.nolabs.nono-py.spike.tag"
-#define OTHER "ai.nolabs.nono-py.other.tag"
-#define FILTER_GLOBAL_NAME 2
-#define NO_REPORT 0x40000000
-#define UNIQ_FLAVOR 17
-
-int sandbox_check(pid_t pid, const char *operation, int type, ...);
-
-struct uniq {
-    uint8_t uuid[16];
-    uint64_t unique_id, parent_unique_id;
-    int32_t version, original_parent_version;
-    uint64_t reserved[2];
-};
-struct record { char name[24]; pid_t pid; int member; int ancestry; };
-
-static int out;
-
-static struct uniq info(pid_t pid) {
-    struct uniq u = {0};
-    if (proc_pidinfo(pid, UNIQ_FLAVOR, 1, &u, sizeof u) != sizeof u) u.unique_id = 0;
-    return u;
-}
-static int denied(pid_t pid, const char *name) {
-    return sandbox_check(pid, "mach-lookup", FILTER_GLOBAL_NAME | NO_REPORT, name);
-}
-static void apply(const char *profile) {
-    char *error = NULL;
-    if (sandbox_init(profile, 0, &error) != 0) {
-        fprintf(stderr, "sandbox_init: %s\n", error);
-        _exit(1);
-    }
-}
-static void report(const char *name, int member, int ancestry) {
-    struct record r = {.pid = getpid(), .member = member, .ancestry = ancestry};
-    strlcpy(r.name, name, sizeof r.name);
-    write(out, &r, sizeof r);
-}
-static void leaf(const char *name, int member, int ancestry) {
-    report(name, member, ancestry);
-    execl("/bin/sleep", "sleep", "30", (char *)NULL);
-    _exit(1);
-}
-
-int main(void) {
-    int fds[2], gate[2];
-    pipe(fds);
-    pipe(gate);
-    out = fds[1];
-    fcntl(out, F_SETFD, FD_CLOEXEC);
-
-    pid_t root = fork();
-    if (root == 0) {
-        char byte;
-        close(gate[1]);
-        read(gate[0], &byte, 1);
-        apply("(version 1)(allow default)"
-              "(allow mach-lookup (global-name \"" CONTROL "\"))"
-              "(deny mach-lookup (global-name \"" TAG "\"))");
-        if (fork() == 0) leaf("child", 1, 1);
-        if (fork() == 0) { setsid(); leaf("setsid", 1, 1); }
-        if (fork() == 0) {
-            char *error = NULL;
-            int nested = sandbox_init("(version 1)(allow default)", 0, &error);
-            fprintf(stderr, "nested sandbox_init returned %d\n", nested);
-            leaf("nested", 1, 1);
-        }
-        pid_t middle = fork();
-        if (middle == 0) {
-            if (fork() == 0) { setsid(); usleep(300000); leaf("double-fork", 1, 0); }
-            _exit(0);
-        }
-        waitpid(middle, NULL, 0);
-        if (fork() == 0) { usleep(700000); leaf("single-fork", 1, 1); }
-        usleep(200000);
-        _exit(0);
-    }
-    struct uniq root_info = info(root);
-    write(gate[1], "g", 1);
-
-    if (fork() == 0) leaf("unsandboxed", 0, 0);
-    if (fork() == 0) {
-        apply("(version 1)(allow default)(deny mach-lookup (global-name \"" OTHER "\"))");
-        leaf("other-tag", 0, 0);
-    }
-    if (fork() == 0) {
-        apply("(version 1)(deny default)");
-        report("deny-default", 0, 0);
-        for (;;) pause();
-    }
-    close(out);
-    sleep(2);
-
-    int tag_ok = 1, ancestry_ok = 1, count = 0;
-    struct record r;
-    fcntl(fds[0], F_SETFL, O_NONBLOCK);
-    while (read(fds[0], &r, sizeof r) == sizeof r) {
-        struct uniq u = info(r.pid);
-        int control = denied(r.pid, CONTROL), tag = denied(r.pid, TAG);
-        int member = control == 0 && tag == 1;
-        int related = u.parent_unique_id == root_info.unique_id ||
-                      u.original_parent_version == root_info.version;
-        printf("%-14s control=%d tag=%d member=%d/%d ancestry=%d/%d\n", r.name, control,
-               tag, member, r.member, related, r.ancestry);
-        tag_ok &= member == r.member;
-        ancestry_ok &= u.unique_id != 0 && related == r.ancestry;
-        count++;
-        kill(r.pid, SIGKILL);
-    }
-    printf("cases=%d TAG=%s ANCESTRY=%s\n", count, tag_ok && count == 8 ? "PASS" : "FAIL",
-           ancestry_ok && count == 8 ? "PASS" : "FAIL");
-    return 0;
-}
-```
-
-The root exits before the check, so every descendant has reparented when the program looks at it. The `double-fork` case expects ancestry to miss it, because the program never recorded the intermediate process.
-
-- [ ] **Step 2: Write the spike workflow**
-
-Create `.github/workflows/spike.yml`:
-
-```yaml
-name: Spike
-on:
-  push:
-    branches: ["spike/**"]
-permissions:
-  contents: read
-jobs:
-  membership:
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-14, macos-15, macos-15-intel, macos-latest]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: sw_vers && uname -m
-      - run: cc -Wall -Wno-deprecated-declarations -o membership spike/membership.c
-      - run: for i in 1 2 3 4 5; do ./membership; done
-```
-
-If GitHub no longer offers one of these runners, remove it and note that in the spec.
-
-- [ ] **Step 3: Push the spike branch and read the results**
-
-Expected: every run prints `cases=8`. Record `TAG` and `ANCESTRY` for each runner.
-
-- [ ] **Step 4: Apply the selection rule**
-
-- `TAG=PASS` in every run: select `tag`.
-- Otherwise, `ANCESTRY=PASS` in every run: select `ancestry`.
-- Otherwise: stop and ask the user. Do not continue with Task 3.
-
-- [ ] **Step 5: Record the decision and commit**
-
-In the spec, add a "Spike result" paragraph under the selection rule with the runner versions, the results, and the run URL. Remove the method that was not selected. Set the status line to `approved design`. Do not merge the spike branch.
-
-```bash
-git add docs/specs/2026-12-24-macos-command-lifecycle-design.md docs/plans/2026-12-24-macos-command-lifecycle.md
-git commit -s -m "docs(spec): select the macOS descendant discovery method"
-```
+The spike selected the sandbox tag. The result is in the "Descendant discovery" section of the spec. The probe is on branch `spike/macos-membership`, which must not be merged.
 
 ---
 
@@ -586,15 +400,13 @@ git commit -s -m "feat(exec): add the supervisor protocol"
 - Test: inline unit tests, and `crates/nono-py-exec/tests/darwin_api.rs` (macOS)
 
 **Interfaces:**
-- Consumes: `ProcessIdentity` from Task 2 and the decision from Task 0.
+- Consumes: `ProcessIdentity` from Task 2.
 - Produces:
 
 ```rust
 pub struct ProcessInfo {
     pub identity: ProcessIdentity,
-    pub pid_version: u32,
     pub parent_unique_id: u64,
-    pub original_parent_version: u32,
     pub zombie: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -613,34 +425,29 @@ pub trait DarwinApi {
 pub struct SystemApi { /* resolved dlsym pointers */ }
 impl SystemApi { pub fn load() -> Result<Self, DarwinError>; }
 
-pub struct Membership { /* selected method */ }
+pub struct Membership { /* control and tag names */ }
 impl Membership {
     pub fn new(execution_id: &str) -> Self;
-    pub fn platform_rules(&self) -> Vec<String>;       // empty for ancestry
-    pub fn verify_root<A: DarwinApi>(&mut self, api: &A, root: &ProcessInfo) -> Result<(), DarwinError>;
-    pub fn contains<A: DarwinApi>(&mut self, api: &A, info: &ProcessInfo) -> Result<bool, DarwinError>;
-    pub fn poll_interval(&self) -> Option<Duration>;   // None for tag, 20 ms for ancestry
+    pub fn platform_rules(&self) -> Vec<String>;
+    pub fn verify_root<A: DarwinApi>(&self, api: &A, root: &ProcessInfo) -> Result<(), DarwinError>;
+    pub fn contains<A: DarwinApi>(&self, api: &A, info: &ProcessInfo) -> Result<bool, DarwinError>;
 }
 ```
 
-`None` from a query means that the process is gone. `denies_mach_lookup` belongs in the trait only when Task 0 selects `tag`.
+`None` from a query means that the process is gone.
 
 - [ ] **Step 1: Write `FakeApi` and the failing membership tests**
 
 `FakeApi` lives behind `#[cfg(test)]`. It holds a table of processes that tests can fork, exec, reparent, exit, and replace with a new process at the same PID.
 
-For `tag`, assert `contains` for these answers of (`control` denied, `tag` denied): `(false, true)` is a member. `(false, false)`, `(true, true)` and `(true, false)` are not. Assert that `verify_root` fails when the root is not a member, and that `platform_rules` returns the allow rule before the deny rule.
-
-For `ancestry`, assert that these are members: a child, a grandchild found after its parent, a child whose parent is dead, a child that ran `exec` after reparenting, and a child of a parent that ran `exec` before the fork and was scanned after it. Assert that these are not members: an unrelated process, and a process with a matching PID version that started before the root.
+Assert `contains` for these answers of (`control` denied, `tag` denied): `(false, true)` is a member. `(false, false)`, `(true, true)` and `(true, false)` are not. Assert that `verify_root` fails when the root is not a member, and that `platform_rules` returns the allow rule before the deny rule.
 
 - [ ] **Step 2: Run the tests**
 
 Run: `cargo test -p nono-py-exec darwin`
 Expected: FAIL to compile.
 
-- [ ] **Step 3: Implement the selected membership method**
-
-For `tag`:
+- [ ] **Step 3: Implement membership**
 
 ```rust
 pub struct Membership { control: String, tag: String }
@@ -659,7 +466,7 @@ impl Membership {
         ]
     }
 
-    pub fn contains<A: DarwinApi>(&mut self, api: &A, info: &ProcessInfo) -> Result<bool, DarwinError> {
+    pub fn contains<A: DarwinApi>(&self, api: &A, info: &ProcessInfo) -> Result<bool, DarwinError> {
         let pid = info.identity.pid;
         Ok(api.denies_mach_lookup(pid, &self.control)? == Some(false)
             && api.denies_mach_lookup(pid, &self.tag)? == Some(true))
@@ -667,38 +474,13 @@ impl Membership {
 }
 ```
 
-For `ancestry`:
-
-```rust
-pub struct Membership {
-    root_start: (u64, u64),
-    unique_ids: HashSet<u64>,
-    pid_versions: HashSet<u32>,
-}
-
-impl Membership {
-    pub fn contains<A: DarwinApi>(&mut self, _api: &A, info: &ProcessInfo) -> Result<bool, DarwinError> {
-        let started = (info.identity.start_sec, info.identity.start_usec);
-        let member = self.unique_ids.contains(&info.identity.unique_id)
-            || (started >= self.root_start
-                && (self.unique_ids.contains(&info.parent_unique_id)
-                    || self.pid_versions.contains(&info.original_parent_version)));
-        if member {
-            self.unique_ids.insert(info.identity.unique_id);
-            self.pid_versions.insert(info.pid_version);
-        }
-        Ok(member)
-    }
-}
-```
-
 - [ ] **Step 4: Implement `SystemApi`**
 
 - `user_pids`: `proc_listpids(PROC_UID_ONLY, getuid())`. Grow the buffer until the result is smaller than the buffer.
-- `process_info`: `proc_pidinfo` with `PROC_PIDT_BSDINFOWITHUNIQID` (18) and `arg = 1`, so that one call returns the identity, the versions, and the zombie state. Declare the private structs with `#[repr(C)]` and assert at compile time that the unique-identifier part is 56 bytes.
+- `process_info`: `proc_pidinfo` with `PROC_PIDT_BSDINFOWITHUNIQID` (18) and `arg = 1`, so that one call returns the identity and the zombie state. Declare the private structs with `#[repr(C)]` and assert at compile time that the unique-identifier part is 56 bytes.
 - `open_task`: `task_name_for_pid`. `audit_token`: `task_info` with `TASK_AUDIT_TOKEN`. A dead port gives `None`.
 - `signal`: `proc_signal_with_audittoken`. Map `ESRCH` to `Stale`. Every other error is a `DarwinError` with the operation, PID, and errno.
-- `load`: resolve `proc_signal_with_audittoken` and, for `tag`, `sandbox_check` with `dlsym`. Error text: `sandboxed_exec requires macOS 14 or later: <symbol> is not available`.
+- `load`: resolve `proc_signal_with_audittoken` and `sandbox_check` with `dlsym`. Error text: `sandboxed_exec requires macOS 14 or later: <symbol> is not available`.
 - Declare `sandbox_check` as variadic:
 
 ```rust
@@ -741,7 +523,6 @@ impl<A: DarwinApi> CommandTree<A> {
     pub fn attach(api: A, membership: Membership, root_pid: i32) -> Result<Self, DarwinError>;
     pub fn root(&self) -> ProcessIdentity;
     pub fn scan(&mut self) -> Result<usize, DarwinError>;   // number of new members
-    pub fn poll_interval(&self) -> Option<Duration>;
     /// `reap` runs once per pass so that the owner can reap its direct child.
     pub fn cleanup(&mut self, attempt: Duration, reap: &mut dyn FnMut()) -> Result<CleanupOutcome, DarwinError>;
 }
@@ -876,7 +657,7 @@ CommandTree::attach (this calls verify_root)
 if getppid() != request.caller_pid: caller is lost, clean up without opening the gate
 send Started, open the gate, start the timeout
 kqueue: NOTE_EXIT for the caller, NOTE_EXIT for the child, read event on control
-wait with the nearest of: timeout, poll_interval
+wait until the timeout
 first event wins: child exit | timeout (124) | caller lost
 cleanup, then send Finished when the caller is alive
 ```
@@ -1143,8 +924,6 @@ def test_existing_status_prevents_the_command_from_starting(work, tmp_path):
     assert not marker.exists()
 ```
 
-If Task 0 selected `ancestry`, mark the `double_fork=True` case `xfail(strict=False)` with the known limit as the reason.
-
 - [ ] **Step 2: Prove that the tests fail without the fix**
 
 Push a branch that contains `main` and only this test file.
@@ -1176,7 +955,7 @@ In `src/sandboxed_exec.rs`, put the macOS branch after the existing argument val
 - Generate the execution ID from 16 bytes of `getentropy`.
 - `lifecycle_dir` on Linux raises `ValueError("lifecycle_dir is only available on macOS")`.
 - Reject a timeout that is not finite with `ValueError`. Infinity currently causes a panic.
-- Canonicalize `lifecycle_dir` and reject it when `caps.path_covered_with_access(<dir>/status.json, Write)` is true. With `tag`, the supervisor also checks `file-write-data` for that path on the gated child.
+- Canonicalize `lifecycle_dir` and reject it when `caps.path_covered_with_access(<dir>/status.json, Write)` is true. The supervisor also checks `file-write-data` for that path on the gated child.
 
 Add `lifecycle_dir` to the PyO3 signature, the docstring, and `_nono_py.pyi`.
 
@@ -1229,6 +1008,6 @@ git commit -s -m "docs: describe the macOS command lifecycle"
 
 ## Completion Evidence
 
-With the user's permission, open a draft pull request against `rochecompaan/nono-py:main`. Its description contains the Task 0 result, the failing run from Task 7 Step 2, the green run, and the four behavior changes as release notes. The full Ubuntu and macOS matrix must pass before an upstream pull request leaves draft state.
+With the user's permission, open a draft pull request against `rochecompaan/nono-py:main`. Its description contains the failing run from Task 7 Step 2, the green run, and the four behavior changes as release notes. The full Ubuntu and macOS matrix must pass before an upstream pull request leaves draft state.
 
 The Satyrn integration is a separate change. It pins an exact nono-py build, passes a worker-specific `lifecycle_dir`, applies the claim rule and waits for a terminal status in `stop()`, and deletes `src/satyrn_evals/nono/darwin.py`.
