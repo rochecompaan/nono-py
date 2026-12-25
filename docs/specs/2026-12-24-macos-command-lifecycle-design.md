@@ -217,7 +217,9 @@ The caller starts the supervisor with `posix_spawn` and these settings:
   instruction. A `killpg` on the caller's group or a terminal Ctrl-C therefore
   cannot stop the supervisor together with the caller.
 - `POSIX_SPAWN_CLOEXEC_DEFAULT` closes every descriptor that is not listed below.
-- The environment is empty.
+- The environment contains only the caller's `HOME`. nono reads it to recognize
+  a grant for the user's keychain. The command receives only the environment in
+  the request.
 
 | Descriptor | Content |
 | --- | --- |

@@ -3,5 +3,7 @@
 pub mod capability;
 pub mod darwin;
 pub mod protocol;
+#[cfg(target_os = "macos")]
+pub mod supervisor;
 
 pub const PROTOCOL_VERSION: u32 = 1;
