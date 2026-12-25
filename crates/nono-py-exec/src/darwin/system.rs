@@ -204,26 +204,37 @@ impl DarwinApi for SystemApi {
         pid: i32,
         query: SandboxQuery<'_>,
     ) -> Result<Option<bool>, DarwinError> {
-        let (operation, filter, value) = match query {
-            SandboxQuery::MachLookup(name) => (c"mach-lookup", SANDBOX_FILTER_GLOBAL_NAME, name),
-            SandboxQuery::FileWrite(path) => (c"file-write-data", SANDBOX_FILTER_PATH, path),
+        let (operations, filter, value): (&[&CStr], _, _) = match query {
+            SandboxQuery::MachLookup(name) => (&[c"mach-lookup"], SANDBOX_FILTER_GLOBAL_NAME, name),
+            SandboxQuery::FileChange(path) => (
+                &[
+                    c"file-write-data",
+                    c"file-write-create",
+                    c"file-write-unlink",
+                ],
+                SANDBOX_FILTER_PATH,
+                path,
+            ),
         };
         let value = CString::new(value)
             .map_err(|error| DarwinError::new("sandbox_check", Some(pid), error.to_string()))?;
-        // SAFETY: both strings are valid, and these filters take one string argument.
-        let result = unsafe {
-            (self.sandbox_check)(
-                pid,
-                operation.as_ptr(),
-                filter | SANDBOX_CHECK_NO_REPORT,
-                value.as_ptr(),
-            )
-        };
-        match result {
-            0 => Ok(Some(false)),
-            1 => Ok(Some(true)),
-            other => self.failure_unless_gone("sandbox_check", pid, other),
+        for operation in operations {
+            // SAFETY: both strings are valid, and these filters take one string argument.
+            let result = unsafe {
+                (self.sandbox_check)(
+                    pid,
+                    operation.as_ptr(),
+                    filter | SANDBOX_CHECK_NO_REPORT,
+                    value.as_ptr(),
+                )
+            };
+            match result {
+                0 => return Ok(Some(false)),
+                1 => {}
+                other => return self.failure_unless_gone("sandbox_check", pid, other),
+            }
         }
+        Ok(Some(true))
     }
 }
 

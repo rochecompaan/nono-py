@@ -201,7 +201,7 @@ impl DarwinApi for FakeApi {
                 (Sandbox::Tagged(id), SandboxQuery::MachLookup(name)) => {
                     name.contains(id.as_str()) && name.ends_with(".tag")
                 }
-                (Sandbox::Tagged(_), SandboxQuery::FileWrite(_)) => true,
+                (Sandbox::Tagged(_), SandboxQuery::FileChange(_)) => true,
             }))
     }
 }

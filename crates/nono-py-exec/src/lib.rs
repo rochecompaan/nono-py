@@ -2,6 +2,7 @@
 
 pub mod capability;
 pub mod darwin;
+pub mod lifecycle;
 pub mod protocol;
 #[cfg(target_os = "macos")]
 pub mod supervisor;

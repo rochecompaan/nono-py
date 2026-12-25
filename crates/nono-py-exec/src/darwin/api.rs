@@ -23,7 +23,8 @@ pub enum SignalResult {
 #[derive(Debug, Clone, Copy)]
 pub enum SandboxQuery<'a> {
     MachLookup(&'a str),
-    FileWrite(&'a str),
+    /// Any way to write, create, or remove the file at this resolved path.
+    FileChange(&'a str),
 }
 
 /// The kernel operations that supervision needs. `None` means that the process is
@@ -33,7 +34,7 @@ pub trait DarwinApi {
     fn process_info(&self, pid: i32) -> Result<Option<ProcessInfo>, DarwinError>;
     fn audit_token(&self, pid: i32) -> Result<Option<AuditToken>, DarwinError>;
     fn signal(&self, token: &AuditToken, signal: i32) -> Result<SignalResult, DarwinError>;
-    /// Whether the sandbox of `pid` denies the operation. A process without a
+    /// Whether the sandbox of `pid` denies the query completely. A process without a
     /// sandbox denies nothing.
     fn sandbox_denies(
         &self,

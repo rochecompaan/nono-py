@@ -113,7 +113,7 @@ fn every_process_of_this_user_can_be_queried() {
     let child = Owned::spawn("/bin/sleep", &["30"]);
     for query in [
         SandboxQuery::MachLookup("ai.nolabs.nono-py.unused"),
-        SandboxQuery::FileWrite("/tmp/unused"),
+        SandboxQuery::FileChange("/tmp/unused"),
     ] {
         assert_eq!(
             api.sandbox_denies(child.pid(), query).unwrap(),

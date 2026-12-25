@@ -9,6 +9,7 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::net::UnixStream,
     },
+    path::Path,
     process::ExitCode,
     ptr,
     time::{Duration, Instant},
@@ -16,9 +17,10 @@ use std::{
 
 use crate::{
     darwin::{
-        CommandTree, DarwinError, GatedChild, Membership, SupervisorError, SystemApi, exit_code,
-        wait_for_exit,
+        CommandTree, DarwinApi, DarwinError, GatedChild, Membership, SandboxQuery, SupervisorError,
+        SystemApi, exit_code, wait_for_exit,
     },
+    lifecycle::{LifecycleError, LifecycleState, LifecycleWriter, STATUS_FILE},
     protocol::{CleanupOutcome, ExecutionRequest, SupervisorMessage, read_message, write_message},
 };
 
@@ -62,18 +64,65 @@ fn not_started(error: String) -> SupervisorMessage {
 }
 
 fn supervise(request: &ExecutionRequest, control: &mut UnixStream) -> SupervisorMessage {
-    let started = SystemApi::load()
-        .map_err(SupervisorError::from)
-        .and_then(|api| {
-            request.validate()?;
-            Ok(api)
-        });
-    let api = match started {
-        Ok(api) => api,
+    let (api, mut status) = match initialize(request) {
+        Ok(ready) => ready,
         Err(error) => return not_started(error.to_string()),
     };
-    match Running::start(&api, request, control) {
-        Ok(running) => running.finish(),
+    let mut finished = execute(&api, request, control, &mut status);
+    if let Err(status_error) = write_result(&mut status, &finished)
+        && let SupervisorMessage::Finished { error, .. } = &mut finished
+    {
+        error.get_or_insert(status_error.to_string());
+    }
+    finished
+}
+
+fn initialize(
+    request: &ExecutionRequest,
+) -> Result<(SystemApi, Option<LifecycleWriter>), SupervisorError> {
+    request.validate()?;
+    let api = SystemApi::load()?;
+    let Some(dir) = &request.lifecycle_dir else {
+        return Ok((api, None));
+    };
+    let supervisor = api
+        .process_info(std::process::id() as i32)?
+        .ok_or_else(|| SupervisorError::Failed("the supervisor has no identity".into()))?;
+    let writer = LifecycleWriter::claim(dir, &request.execution_id, supervisor.identity)?;
+    Ok((api, Some(writer)))
+}
+
+/// Writes the terminal state. It reports the cleanup and not the command, so a
+/// command that never ran also ends as `succeeded`.
+fn write_result(
+    status: &mut Option<LifecycleWriter>,
+    finished: &SupervisorMessage,
+) -> Result<(), LifecycleError> {
+    let (Some(writer), SupervisorMessage::Finished { cleanup, error, .. }) = (status, finished)
+    else {
+        return Ok(());
+    };
+    match cleanup {
+        CleanupOutcome::Complete | CleanupOutcome::NotStarted => {
+            writer.write(LifecycleState::Succeeded, None, None)
+        }
+        CleanupOutcome::Incomplete { remaining } => {
+            let reason = error
+                .clone()
+                .unwrap_or_else(|| format!("processes remain: {remaining:?}"));
+            writer.write(LifecycleState::Failed, None, Some(&reason))
+        }
+    }
+}
+
+fn execute(
+    api: &SystemApi,
+    request: &ExecutionRequest,
+    control: &mut UnixStream,
+    status: &mut Option<LifecycleWriter>,
+) -> SupervisorMessage {
+    match Running::start(api, request, control, status) {
+        Ok(running) => running.finish(status),
         // The child already wrote the reason to standard error.
         Err(SupervisorError::ChildExited(code)) => SupervisorMessage::Finished {
             exit_code: Some(code),
@@ -104,11 +153,15 @@ impl<'a> Running<'a> {
         api: &'a SystemApi,
         request: &ExecutionRequest,
         control: &mut UnixStream,
+        status: &mut Option<LifecycleWriter>,
     ) -> Result<Self, SupervisorError> {
         let membership = Membership::new(&request.execution_id);
         let gated = GatedChild::prepare(request, &membership)?;
         release_streams()?;
         let tree = CommandTree::attach(api, membership, gated.pid())?;
+        if let Some(dir) = &request.lifecycle_dir {
+            check_status_is_protected(api, gated.pid(), dir)?;
+        }
         let events = Events::watch(request.caller_pid, gated.pid(), control)?;
         // The caller can exit before the watch exists, and its PID can be reused.
         // SAFETY: getppid has no preconditions.
@@ -116,6 +169,9 @@ impl<'a> Running<'a> {
             return Err(SupervisorError::Failed("the caller has exited".into()));
         }
         write_message(control, &SupervisorMessage::Started { child: tree.root() })?;
+        if let Some(writer) = status {
+            writer.write(LifecycleState::Running, Some(tree.root()), None)?;
+        }
 
         let child = DirectChild {
             pid: gated.pid(),
@@ -134,8 +190,12 @@ impl<'a> Running<'a> {
         })
     }
 
-    fn finish(mut self) -> SupervisorMessage {
+    fn finish(mut self, status: &mut Option<LifecycleWriter>) -> SupervisorMessage {
         let end = self.wait();
+        if let Some(writer) = status {
+            // The write of the terminal state repeats and reports a failure.
+            let _ = writer.write(LifecycleState::Cleaning, None, None);
+        }
         let cleanup = self
             .tree
             .cleanup(CLEANUP_ATTEMPT, &mut || self.child.reap());
@@ -188,6 +248,21 @@ impl<'a> Running<'a> {
             }
         }
     }
+}
+
+/// The command must not be able to report its own cleanup.
+fn check_status_is_protected(api: &SystemApi, pid: i32, dir: &Path) -> Result<(), SupervisorError> {
+    // Seatbelt compares resolved paths.
+    let path = dir.canonicalize()?.join(STATUS_FILE);
+    let path = path.to_str().ok_or_else(|| {
+        SupervisorError::Failed("lifecycle_dir must be a valid UTF-8 path".into())
+    })?;
+    if api.sandbox_denies(pid, SandboxQuery::FileChange(path))? == Some(true) {
+        return Ok(());
+    }
+    Err(SupervisorError::Failed(format!(
+        "the sandbox lets the command change {path}"
+    )))
 }
 
 struct DirectChild {
@@ -325,6 +400,12 @@ impl Events {
 
 impl From<DarwinError> for SupervisorError {
     fn from(error: DarwinError) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl From<LifecycleError> for SupervisorError {
+    fn from(error: LifecycleError) -> Self {
         Self::Failed(error.to_string())
     }
 }
