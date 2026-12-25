@@ -33,7 +33,7 @@ mod macos {
 
     use nono_py_exec::darwin::{GatedChild, Membership, SupervisorError};
 
-    use super::common::{TempDir, request, shell, wait_for};
+    use super::common::{TempDir, request, wait_for};
 
     fn prepare(request: &nono_py_exec::protocol::ExecutionRequest) -> GatedChild {
         GatedChild::prepare(request, &Membership::new(&request.execution_id)).unwrap()
@@ -117,18 +117,22 @@ mod macos {
         // SAFETY: the descriptor is open.
         let leaked = unsafe { libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&leak), 40) };
         assert_eq!(leaked, 40);
-        let child = prepare(&shell(&format!("ls /dev/fd > {}", out.display()), &dir.0));
+        // `ls /dev/fd` would also show the descriptors that `ls` opens.
+        let script = "@open = grep { my $copy = POSIX::dup($_); \
+                      defined($copy) and POSIX::close($copy) } 0..255; \
+                      open(F, '>', $ARGV[0]); print F \"@open\"; close F";
+        let child = prepare(&request(
+            "/usr/bin/perl",
+            &["-MPOSIX", "-e", script, out.to_str().unwrap()],
+            &dir.0,
+        ));
         let pid = child.pid();
         child.open().unwrap();
         assert_eq!(wait(pid), 0);
         // SAFETY: this test owns the descriptor.
         unsafe { libc::close(40) };
         let listed = fs::read_to_string(out).unwrap();
-        // `ls` opens the directory itself.
-        assert_eq!(
-            listed.split_whitespace().collect::<Vec<_>>(),
-            ["0", "1", "2", "3"]
-        );
+        assert_eq!(listed, "0 1 2");
     }
 
     pub fn setup_failure() {

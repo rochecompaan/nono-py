@@ -252,7 +252,7 @@ impl<'a> Running<'a> {
 
 /// The command must not be able to report its own cleanup.
 fn check_status_is_protected(api: &SystemApi, pid: i32, dir: &Path) -> Result<(), SupervisorError> {
-    // Seatbelt compares resolved paths.
+    // Seatbelt compares resolved paths. The file exists since the claim.
     let path = dir.canonicalize()?.join(STATUS_FILE);
     let path = path.to_str().ok_or_else(|| {
         SupervisorError::Failed("lifecycle_dir must be a valid UTF-8 path".into())

@@ -1,6 +1,8 @@
 //! Checks the kernel interfaces against real processes that this test owns.
 #![cfg(target_os = "macos")]
 
+mod common;
+
 use std::{
     io::Write,
     process::{Child, Command, Stdio},
@@ -111,9 +113,12 @@ fn every_process_of_this_user_can_be_queried() {
         assert!(answer.is_ok(), "{answer:?}");
     }
     let child = Owned::spawn("/bin/sleep", &["30"]);
+    let dir = common::TempDir::new("query");
+    let file = dir.path("file");
+    std::fs::write(&file, "").unwrap();
     for query in [
         SandboxQuery::MachLookup("ai.nolabs.nono-py.unused"),
-        SandboxQuery::FileChange("/tmp/unused"),
+        SandboxQuery::FileChange(file.to_str().unwrap()),
     ] {
         assert_eq!(
             api.sandbox_denies(child.pid(), query).unwrap(),

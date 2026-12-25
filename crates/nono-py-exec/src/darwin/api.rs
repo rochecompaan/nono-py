@@ -23,7 +23,8 @@ pub enum SignalResult {
 #[derive(Debug, Clone, Copy)]
 pub enum SandboxQuery<'a> {
     MachLookup(&'a str),
-    /// Any way to write, create, or remove the file at this resolved path.
+    /// Any way to write, create, or remove the file at this resolved path. The file
+    /// must exist, because macOS reports a missing file as denied.
     FileChange(&'a str),
 }
 
