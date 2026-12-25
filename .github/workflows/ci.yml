@@ -109,6 +109,33 @@ jobs:
           source .venv/bin/activate
           pytest tests/ -v
 
+      - name: Run Rust tests
+        if: matrix.python-version == '3.13'
+        run: cargo test -p nono-py-exec
+
+      - name: Run clippy on the macOS code
+        if: runner.os == 'macOS' && matrix.python-version == '3.13'
+        run: |
+          rustup component add clippy
+          cargo clippy -p nono-py-exec --all-targets -- -D warnings
+
+      - name: Check supervisor packaging
+        if: runner.os == 'macOS' && matrix.python-version == '3.13'
+        run: |
+          source .venv/bin/activate
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          out="$RUNNER_TEMP/packaging"
+          for target in x86_64-apple-darwin aarch64-apple-darwin; do
+            maturin build --release --target "$target" --out "$out/$target"
+            unzip -o -q "$out/$target"/*.whl 'nono_py/_bin/*' -d "$out/wheel-$target"
+            lipo -archs "$out/wheel-$target/nono_py/_bin/nono-py-supervisor"
+          done
+          maturin sdist --out "$out/sdist"
+          python -m venv "$out/venv"
+          "$out/venv/bin/pip" install "$out"/sdist/*.tar.gz
+          cd "$out"
+          venv/bin/python -c "import nono_py, pathlib, subprocess; subprocess.run([pathlib.Path(nono_py.__file__).parent / '_bin/nono-py-supervisor', '--version'], check=True)"
+
   typecheck:
     name: Type Check
     runs-on: ubuntu-latest
