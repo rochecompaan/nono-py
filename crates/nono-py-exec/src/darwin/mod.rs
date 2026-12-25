@@ -8,8 +8,10 @@ mod fake;
 mod membership;
 #[cfg(target_os = "macos")]
 mod system;
+mod tree;
 
 pub use api::{AuditToken, DarwinApi, DarwinError, ProcessInfo, SandboxQuery, SignalResult};
 pub use membership::Membership;
 #[cfg(target_os = "macos")]
 pub use system::SystemApi;
+pub use tree::CommandTree;

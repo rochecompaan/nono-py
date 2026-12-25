@@ -103,10 +103,6 @@ impl FakeApi {
         self.change(pid, |process| process.version = version);
     }
 
-    pub fn unique_id(&self, pid: i32) -> u64 {
-        self.processes.borrow()[&pid].info.identity.unique_id
-    }
-
     /// Runs `hook` right after the `count`th call of this kind returns its data.
     pub fn after(&self, call: Call, count: u32, hook: impl FnOnce(&FakeApi) + 'static) {
         self.after.borrow_mut().push((call, count, Box::new(hook)));
