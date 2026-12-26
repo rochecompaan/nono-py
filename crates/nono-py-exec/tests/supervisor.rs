@@ -135,6 +135,16 @@ fn invalid_requests_start_nothing() {
     assert!(!marker.exists());
 }
 
+#[test]
+fn a_supervisor_that_starts_after_its_caller_died_exits() {
+    let mut supervisor = Supervisor::spawn_orphan();
+    let limit = Some(Duration::from_secs(10));
+    supervisor.control.set_read_timeout(limit).unwrap();
+    // Nothing was sent, so the end of the stream means that the supervisor exited.
+    let read = supervisor.control.read(&mut [0]);
+    assert!(matches!(read, Ok(0)), "{read:?}");
+}
+
 fn assert_rejected(message: Option<SupervisorMessage>) {
     assert!(
         matches!(

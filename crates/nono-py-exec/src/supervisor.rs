@@ -30,6 +30,8 @@ use crate::{
 const CONTROL_DESCRIPTOR: i32 = 3;
 const CLEANUP_ATTEMPT: Duration = Duration::from_secs(2);
 const TIMED_OUT: i32 = 124;
+/// The parent of every process whose own parent has died.
+const LAUNCHD: i32 = 1;
 /// The child only applies limits, a directory and a sandbox.
 const SETUP_LIMIT: Duration = Duration::from_secs(30);
 
@@ -50,6 +52,11 @@ pub fn run(control: UnixStream) -> ExitCode {
 
     // SAFETY: getppid has no preconditions.
     let caller = unsafe { libc::getppid() };
+    // The caller already died. Its socket can still be open in another process, so
+    // reading the request could wait forever.
+    if caller == LAUNCHD {
+        return ExitCode::from(2);
+    }
     let Ok(mut control) = Peer::new(control, caller, || {}) else {
         return ExitCode::from(2);
     };

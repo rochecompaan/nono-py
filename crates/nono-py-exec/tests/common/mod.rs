@@ -104,6 +104,8 @@ pub fn shell(script: &str, writable: &Path) -> ExecutionRequest {
     request("/bin/sh", &["-c", script], writable)
 }
 
+const SUPERVISOR: &str = env!("CARGO_BIN_EXE_nono-py-supervisor");
+
 /// A supervisor process whose control socket this test holds.
 pub struct Supervisor {
     pub process: Child,
@@ -112,8 +114,19 @@ pub struct Supervisor {
 
 impl Supervisor {
     pub fn spawn() -> Self {
+        Self::spawn_with(Command::new(SUPERVISOR))
+    }
+
+    /// Its parent has already exited when the supervisor starts. `process` is that
+    /// parent, and this test keeps the caller's end of the control socket open.
+    pub fn spawn_orphan() -> Self {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "(sleep 1; exec \"$0\") &", SUPERVISOR]);
+        Self::spawn_with(command)
+    }
+
+    fn spawn_with(mut command: Command) -> Self {
         let (control, theirs) = UnixStream::pair().unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_nono-py-supervisor"));
         command
             .env_clear()
             .stdin(Stdio::piped())
