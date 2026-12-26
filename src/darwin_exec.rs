@@ -7,7 +7,7 @@ use nono_py_exec::{
     PROTOCOL_VERSION,
     capability::CapabilityData,
     client,
-    lifecycle::{STATUS_FILE, check_directory},
+    lifecycle::{STATUS_FILE, resolve_directory},
     protocol::{ExecutionRequest, Limits},
 };
 use pyo3::{
@@ -80,10 +80,9 @@ fn execution_id() -> PyResult<String> {
 }
 
 fn resolve_lifecycle_dir(dir: &str, caps: &nono::CapabilitySet) -> PyResult<PathBuf> {
-    let resolved = Path::new(dir).canonicalize().map_err(|error| {
-        PyValueError::new_err(format!("lifecycle_dir {dir} is not accessible: {error}"))
-    })?;
-    check_directory(&resolved).map_err(|error| PyValueError::new_err(error.to_string()))?;
+    // The runner uses this path as it is, so the check must see its links.
+    let resolved = resolve_directory(Path::new(dir))
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
     // The supervisor repeats this check against the applied sandbox.
     if caps.path_covered_with_access(&resolved.join(STATUS_FILE), AccessMode::Write) {
         return Err(PyValueError::new_err(format!(

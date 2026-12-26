@@ -335,14 +335,16 @@ result = sandboxed_exec(caps, ["python", "agent.py"], lifecycle_dir="/path/to/st
 ```
 
 The directory must exist, belong to the current user, and not be writable by its
-group or by others. Use a new directory for each execution, and a path without
-symbolic links. `caps` must not let the command write there, or move the directory
-or any of its parents, because the command could then report its own cleanup.
+group or by others. Use a new directory for each execution. `caps` must not let
+the command write there, or move the directory or any of its parents, because the
+command could then report its own cleanup.
 
 Each parent directory must belong to the current user or to root, and must not be
 writable by its group or by others unless it has the sticky bit, as `/tmp` does.
 Otherwise another user could put a different directory in its place, so
-`sandboxed_exec()` raises `ValueError`.
+`sandboxed_exec()` raises `ValueError`. It also rejects a path that contains `..` or
+a symbolic link, except for the links of macOS itself, such as `/tmp`. Pass
+`os.path.realpath(directory)`, and use the same path in the runner.
 
 The supervisor replaces `status.json` in one step at each change:
 

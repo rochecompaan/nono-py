@@ -4,7 +4,7 @@ use std::{
     fmt, fs,
     io::{self, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
 };
 
@@ -62,44 +62,75 @@ impl fmt::Display for LifecycleError {
 
 impl std::error::Error for LifecycleError {}
 
-/// Rejects a directory where another user could replace the status, or that another
-/// user could replace itself by renaming it or one of its parents.
-pub fn check_directory(dir: &Path) -> Result<(), LifecycleError> {
-    let reject = |reason: &str| Err(LifecycleError::Directory(dir.into(), reason.into()));
-    let metadata = match fs::symlink_metadata(dir) {
-        Ok(metadata) => metadata,
-        Err(error) => return reject(&format!("is not accessible: {error}")),
-    };
+/// Resolves the directory of a status file. Rejects it when another user could
+/// replace the status, or when `dir` could later lead to a different directory.
+pub fn resolve_directory(dir: &Path) -> Result<PathBuf, LifecycleError> {
+    let reject = |reason: String| LifecycleError::Directory(dir.into(), reason);
     // SAFETY: geteuid has no preconditions.
     let user = unsafe { libc::geteuid() };
-    if !metadata.is_dir() {
-        reject("is not a directory")
+    let resolved = without_links(dir).map_err(reject)?;
+    let metadata = fs::symlink_metadata(&resolved).map_err(|error| reject(inaccessible(&error)))?;
+    let reason = if !metadata.is_dir() {
+        Some("is not a directory".into())
     } else if metadata.uid() != user {
-        reject("belongs to another user")
+        Some("belongs to another user".into())
     } else if metadata.mode() & 0o022 != 0 {
-        reject("is writable by its group or by others")
-    } else if let Some(reason) = granted_by_list(dir, Grant::Anything) {
-        reject(&reason)
+        Some("is writable by its group or by others".into())
     } else {
-        let resolved = dir
-            .canonicalize()
-            .map_err(|error| LifecycleError::Io(dir.into(), error))?;
-        for parent in resolved.ancestors().skip(1) {
-            if let Some(reason) = replaceable_through(parent, user) {
-                let parent = parent.display();
-                return reject(&format!("can be replaced, because {parent} {reason}"));
-            }
-        }
-        Ok(())
+        granted_by_list(&resolved, Grant::Anything)
+    };
+    if let Some(reason) = reason {
+        return Err(reject(reason));
     }
+    for parent in resolved.ancestors().skip(1) {
+        if let Some(reason) = replaceable_through(parent, user) {
+            let parent = parent.display();
+            let reason = format!("can be replaced, because {parent} {reason}");
+            return Err(reject(reason));
+        }
+    }
+    Ok(resolved)
+}
+
+fn inaccessible(error: &io::Error) -> String {
+    format!("is not accessible: {error}")
+}
+
+/// Makes `path` absolute. A runner uses the path as it is, so the checks of the
+/// resolved path protect it only if nobody can redirect it: not another user, and not
+/// the command, which has the same user. Links in the root directory, such as `/tmp`
+/// on macOS, belong to the system.
+fn without_links(path: &Path) -> Result<PathBuf, String> {
+    let absolute = std::path::absolute(path).map_err(|error| inaccessible(&error))?;
+    let mut current = PathBuf::new();
+    for name in absolute.components() {
+        if name == Component::ParentDir {
+            return Err("contains `..`; use the resolved path".into());
+        }
+        current.push(name);
+        let metadata = fs::symlink_metadata(&current).map_err(|error| inaccessible(&error))?;
+        if !metadata.is_symlink() {
+            continue;
+        }
+        if current.parent() != Some(Path::new("/")) {
+            let link = current.display();
+            return Err(format!(
+                "goes through the symbolic link {link}; use the resolved path"
+            ));
+        }
+        current = current
+            .canonicalize()
+            .map_err(|error| inaccessible(&error))?;
+    }
+    Ok(current)
 }
 
 /// Why another user could rename an entry of `parent`. The entry itself must belong
-/// to `user` or to root, which holds when this accepts each directory of a path.
+/// to `user` or to root, which holds when this accepts each parent of a directory.
 fn replaceable_through(parent: &Path, user: u32) -> Option<String> {
     let metadata = match fs::symlink_metadata(parent) {
         Ok(metadata) => metadata,
-        Err(error) => return Some(format!("is not accessible: {error}")),
+        Err(error) => return Some(inaccessible(&error)),
     };
     // With the sticky bit, only the owner of an entry or of `parent` can rename it.
     let sticky = metadata.mode() & 0o1000 != 0;
@@ -158,12 +189,8 @@ impl LifecycleWriter {
         execution_id: &str,
         supervisor: ProcessIdentity,
     ) -> Result<Self, LifecycleError> {
-        check_directory(dir)?;
-        let resolved = dir
-            .canonicalize()
-            .map_err(|error| LifecycleError::Io(dir.into(), error))?;
         let writer = Self {
-            dir: resolved,
+            dir: resolve_directory(dir)?,
             status: LifecycleStatus {
                 version: STATUS_VERSION,
                 execution_id: execution_id.into(),
@@ -366,18 +393,15 @@ mod tests {
         let dir = Dir::new();
         for mode in [0o770, 0o707, 0o722] {
             dir.mode(mode);
-            assert!(check_directory(&dir.0).is_err(), "{mode:o}");
+            assert!(resolve_directory(&dir.0).is_err(), "{mode:o}");
             assert!(LifecycleWriter::claim(&dir.0, "id", SUPERVISOR).is_err());
         }
         dir.mode(0o755);
-        assert!(check_directory(&dir.0).is_ok());
+        assert!(resolve_directory(&dir.0).is_ok());
 
-        let link = dir.0.join("link");
-        symlink(&dir.0, &link).unwrap();
-        assert!(check_directory(&link).is_err());
-        assert!(check_directory(&dir.0.join("missing")).is_err());
+        assert!(resolve_directory(&dir.0.join("missing")).is_err());
         fs::write(dir.0.join("file"), "").unwrap();
-        assert!(check_directory(&dir.0.join("file")).is_err());
+        assert!(resolve_directory(&dir.0.join("file")).is_err());
     }
 
     #[test]
@@ -388,18 +412,37 @@ mod tests {
         for path in [private.parent().unwrap(), &private] {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
-        check_directory(&private).unwrap();
+        resolve_directory(&private).unwrap();
 
         for mode in [0o777, 0o770] {
             outer.mode(mode);
-            let error = check_directory(&private).unwrap_err().to_string();
+            let error = resolve_directory(&private).unwrap_err().to_string();
             let outer = outer.0.canonicalize().unwrap();
             assert!(error.contains(&format!("{} ", outer.display())), "{error}");
             assert!(LifecycleWriter::claim(&private, "id", SUPERVISOR).is_err());
         }
         // The sticky bit, as on /tmp, lets only the owner move an entry.
         outer.mode(0o1777);
-        check_directory(&private).unwrap();
+        resolve_directory(&private).unwrap();
+    }
+
+    #[test]
+    fn a_path_that_can_be_redirected_is_rejected() {
+        let private = Dir::new();
+        let outer = Dir::new();
+        let (link, entry) = (outer.0.join("link"), private.0.join("entry"));
+        symlink(&private.0, &link).unwrap();
+        fs::create_dir(&entry).unwrap();
+        fs::set_permissions(&entry, fs::Permissions::from_mode(0o700)).unwrap();
+        resolve_directory(&entry).unwrap();
+
+        let parent = outer.0.join("..").join(private.0.file_name().unwrap());
+        for path in [link.clone(), link.join("entry"), parent] {
+            let error = resolve_directory(&path).unwrap_err().to_string();
+            assert!(error.contains("use the resolved path"), "{error}");
+            assert!(LifecycleWriter::claim(&path, "id", SUPERVISOR).is_err());
+        }
+        assert!(!private.0.join(STATUS_FILE).exists());
     }
 
     #[cfg(target_os = "macos")]
@@ -413,26 +456,26 @@ mod tests {
         };
         // Home directories have this entry by default.
         chmod(&["+a", "everyone deny delete"]);
-        check_directory(&dir.0).unwrap();
+        resolve_directory(&dir.0).unwrap();
 
         chmod(&["+a", "everyone allow add_file,delete_child"]);
-        assert!(check_directory(&dir.0).is_err());
+        assert!(resolve_directory(&dir.0).is_err());
         assert!(LifecycleWriter::claim(&dir.0, "id", SUPERVISOR).is_err());
         assert_eq!(dir.files(), 0);
 
         chmod(&["-N"]);
-        check_directory(&dir.0).unwrap();
+        resolve_directory(&dir.0).unwrap();
 
         // On a parent, only the right to rename matters.
         let private = dir.0.join("private");
         fs::create_dir(&private).unwrap();
         fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
         chmod(&["+a", "everyone allow list,search,add_file"]);
-        check_directory(&private).unwrap();
+        resolve_directory(&private).unwrap();
         for permission in ["delete", "delete_child", "writesecurity", "chown"] {
             chmod(&["-N"]);
             chmod(&["+a", &format!("everyone allow {permission}")]);
-            assert!(check_directory(&private).is_err(), "{permission}");
+            assert!(resolve_directory(&private).is_err(), "{permission}");
         }
         chmod(&["-N"]);
     }
