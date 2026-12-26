@@ -33,13 +33,12 @@ pub struct Peer {
     pid: i32,
     /// The kernel reports an exit only once.
     exited: Cell<bool>,
-    on_idle: fn(i32),
+    on_idle: Box<dyn Fn()>,
 }
 
 impl Peer {
-    /// `on_idle` receives the peer's PID about once per second while a read or a
-    /// write waits.
-    pub fn new(stream: UnixStream, pid: i32, on_idle: fn(i32)) -> io::Result<Self> {
+    /// `on_idle` runs about once per second while a read or a write waits.
+    pub fn new(stream: UnixStream, pid: i32, on_idle: impl Fn() + 'static) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         // SAFETY: kqueue returns a new descriptor or -1.
         let queue = unsafe { libc::kqueue() };
@@ -52,7 +51,7 @@ impl Peer {
             queue: unsafe { OwnedFd::from_raw_fd(queue) },
             pid,
             exited: Cell::new(false),
-            on_idle,
+            on_idle: Box::new(on_idle),
         };
         match peer.watch_exit(pid) {
             Err(error) if error.raw_os_error() == Some(libc::ESRCH) => peer.exited.set(true),
@@ -173,7 +172,7 @@ impl Peer {
             }
             self.add(self.socket() as usize, filter, libc::EV_ONESHOT, 0)?;
             if self.next(Some(IDLE_INTERVAL))?.is_none() {
-                (self.on_idle)(self.pid);
+                (self.on_idle)();
             }
         }
     }

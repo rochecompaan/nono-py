@@ -118,7 +118,7 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
             let mut error = None;
             let scan = record(&mut error, self.scan());
             for member in self.members.values() {
-                record(&mut error, self.signal(member, libc::SIGKILL));
+                record(&mut error, send(self.api, member, libc::SIGKILL));
             }
             reap();
             record(&mut error, self.forget_dead());
@@ -152,7 +152,7 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
         let mut stopping: Vec<_> = self.members.values().copied().collect();
         while !stopping.is_empty() {
             for member in &stopping {
-                let _ = self.signal(member, libc::SIGSTOP);
+                let _ = send(self.api, member, libc::SIGSTOP);
             }
             if Instant::now() >= deadline {
                 return;
@@ -226,39 +226,11 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
         Ok(Examined::Harmless)
     }
 
-    fn signal(&self, member: &ProcessIdentity, signal: i32) -> Result<(), DarwinError> {
-        for _ in 0..SIGNAL_TRIES {
-            let token = self.api.audit_token(member.pid)?;
-            // The order matters. If the member is alive now, it also owned the PID
-            // when the token was read.
-            if !self.is_alive(member)? {
-                return Ok(());
-            }
-            if let Some(token) = token
-                && self.api.signal(&token, signal)? == SignalResult::Delivered
-            {
-                return Ok(());
-            }
-        }
-        Err(DarwinError::new(
-            "signal",
-            Some(member.pid),
-            "the process image kept changing",
-        ))
-    }
-
-    fn is_alive(&self, member: &ProcessIdentity) -> Result<bool, DarwinError> {
-        Ok(self
-            .api
-            .process_info(member.pid)?
-            .is_some_and(|info| info.identity.unique_id == member.unique_id && !info.zombie))
-    }
-
     fn forget_dead(&mut self) -> Result<(), DarwinError> {
         let mut error = None;
         let mut dead = Vec::new();
         for member in self.members.values() {
-            if record(&mut error, self.is_alive(member)) == Some(false) {
+            if record(&mut error, is_alive(self.api, member)) == Some(false) {
                 dead.push(member.unique_id);
             }
         }
@@ -267,6 +239,47 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
         }
         error.map_or(Ok(()), Err)
     }
+}
+
+fn send<A: DarwinApi>(api: &A, member: &ProcessIdentity, signal: i32) -> Result<(), DarwinError> {
+    for _ in 0..SIGNAL_TRIES {
+        let token = api.audit_token(member.pid)?;
+        // The order matters. If the member is alive now, it also owned the PID
+        // when the token was read.
+        if !is_alive(api, member)? {
+            return Ok(());
+        }
+        if let Some(token) = token
+            && api.signal(&token, signal)? == SignalResult::Delivered
+        {
+            return Ok(());
+        }
+    }
+    Err(DarwinError::new(
+        "signal",
+        Some(member.pid),
+        "the process image kept changing",
+    ))
+}
+
+fn is_alive<A: DarwinApi>(api: &A, member: &ProcessIdentity) -> Result<bool, DarwinError> {
+    Ok(api
+        .process_info(member.pid)?
+        .is_some_and(|info| info.identity.unique_id == member.unique_id && !info.zombie))
+}
+
+/// Kills `process` if it is suspended, and never another process with its PID.
+pub fn kill_if_stopped<A: DarwinApi>(
+    api: &A,
+    process: &ProcessIdentity,
+) -> Result<(), DarwinError> {
+    let stopped = api
+        .process_info(process.pid)?
+        .is_some_and(|info| info.stopped && info.identity.unique_id == process.unique_id);
+    if stopped {
+        send(api, process, libc::SIGKILL)?;
+    }
+    Ok(())
 }
 
 /// Keeps the first error and lets the caller continue.
@@ -477,6 +490,30 @@ mod tests {
             assert_eq!(process.signals, [0; 0], "reused after token {calls}");
             assert!(!process.info.zombie);
         }
+    }
+
+    #[test]
+    fn only_the_suspended_process_itself_is_killed() {
+        let api = FakeApi::default();
+        let pid = api.spawn(Sandbox::None);
+        let process = api.processes.borrow()[&pid].info.identity;
+        kill_if_stopped(&api, &process).unwrap();
+        assert_eq!(live(&api), [pid], "it was not suspended");
+
+        // Another suspended process gets the PID, before and during the check.
+        api.after(Call::AuditToken, 1, move |api| {
+            api.spawn_at(pid, Sandbox::None);
+            api.change(pid, |p| p.info.stopped = true);
+        });
+        api.change(pid, |p| p.info.stopped = true);
+        for _ in 0..2 {
+            kill_if_stopped(&api, &process).unwrap();
+            assert_eq!(live(&api), [pid], "another process was killed");
+        }
+
+        let process = api.processes.borrow()[&pid].info.identity;
+        kill_if_stopped(&api, &process).unwrap();
+        assert_eq!(live(&api), [0; 0]);
     }
 
     #[test]

@@ -50,7 +50,7 @@ pub fn run(control: UnixStream) -> ExitCode {
 
     // SAFETY: getppid has no preconditions.
     let caller = unsafe { libc::getppid() };
-    let Ok(mut control) = Peer::new(control, caller, |_| {}) else {
+    let Ok(mut control) = Peer::new(control, caller, || {}) else {
         return ExitCode::from(2);
     };
     let finished = match read_message::<_, ExecutionRequest>(&mut control) {

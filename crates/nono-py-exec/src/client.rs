@@ -16,7 +16,7 @@ use std::{
 };
 
 use crate::{
-    darwin::{CommandTree, DarwinApi, Membership, SystemApi, wait_for_exit},
+    darwin::{CommandTree, DarwinApi, Membership, SystemApi, kill_if_stopped, wait_for_exit},
     output::OutputReader,
     peer::Peer,
     protocol::{
@@ -107,8 +107,24 @@ fn converse(
     supervisor: i32,
     request: &ExecutionRequest,
 ) -> Result<i32, ClientError> {
-    let mut control = Peer::new(control, supervisor, kill_if_stopped)
-        .map_err(|error| ClientError(format!("could not watch the supervisor: {error}")))?;
+    let unwatched =
+        |error: &dyn fmt::Display| ClientError(format!("could not watch the supervisor: {error}"));
+    // Without a request the supervisor waits, so this PID is still its own.
+    let api = SystemApi::load().map_err(|error| unwatched(&error))?;
+    let identity = api
+        .process_info(supervisor)
+        .map_err(|error| unwatched(&error))?
+        .map(|info| info.identity);
+    // A policy that permits signals to other processes lets the command suspend its
+    // supervisor, which can then enforce nothing. Its death makes the caller take over.
+    let kill_if_stopped = move || {
+        if let Some(identity) = &identity {
+            // The next idle check repeats a failure.
+            let _ = kill_if_stopped(&api, identity);
+        }
+    };
+    let mut control =
+        Peer::new(control, supervisor, kill_if_stopped).map_err(|error| unwatched(&error))?;
     write_message(&mut control, request)?;
     let mut started = None;
     loop {
@@ -134,18 +150,6 @@ fn converse(
                 recover(request, child)
             )),
         });
-    }
-}
-
-/// A policy that permits signals to other processes lets the command suspend its
-/// supervisor, which can then enforce nothing. Its death makes the caller take over.
-fn kill_if_stopped(supervisor: i32) {
-    let stopped = SystemApi::load()
-        .and_then(|api| api.process_info(supervisor))
-        .is_ok_and(|info| info.is_some_and(|info| info.stopped));
-    if stopped {
-        // SAFETY: the supervisor is an unreaped child, so its PID cannot be reused.
-        unsafe { libc::kill(supervisor, libc::SIGKILL) };
     }
 }
 
