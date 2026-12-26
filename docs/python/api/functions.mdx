@@ -395,6 +395,9 @@ After the runner has killed the calling process, it must do these steps:
 - If a process outside the command holds its output open, `sandboxed_exec()`
   raises `RuntimeError` after two seconds instead of waiting.
 - All processes must belong to the same user as the caller.
+- If a program with several threads forks without starting a new program, a
+  `sandboxed_exec()` call in the forked process can wait forever. With
+  `multiprocessing`, use the `spawn` start method, which is the default on macOS.
 - CI tests macOS 15 and later. macOS 14 is supported but not tested there.
 
 ### Linux Static Seccomp Baseline
