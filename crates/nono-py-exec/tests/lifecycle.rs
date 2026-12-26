@@ -254,7 +254,7 @@ fn a_policy_that_allows_any_way_to_replace_the_status_prevents_the_start() {
     let dir = scene.status.0.display();
     let status = scene.status.path(STATUS_FILE);
     let mut accepted = Vec::new();
-    for operation in ["unlink", "mode", "acl", "owner"] {
+    for operation in ["unlink", "mode", "acl", "owner", "flags"] {
         for path in [dir.to_string(), status.display().to_string()] {
             let rule = format!("(allow file-write-{operation} (literal \"{path}\"))");
             let mut request = scene.request();

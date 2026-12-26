@@ -30,7 +30,8 @@ pub enum SandboxQuery<'a> {
     /// file as denied.
     FileChange(&'a str),
     /// Any way to put something else at this resolved path, or to let another user do
-    /// that: removal, renaming, or a change of the owner or the permissions.
+    /// that: removal, renaming, or a change of the owner or the permissions. Also a
+    /// change of the file flags, which can prevent any later change.
     FileReplace(&'a str),
 }
 
