@@ -1,12 +1,17 @@
 //! Builds the macOS supervisor into OUT_DIR. Maturin copies it into the package
 //! because it does not ship a `bin` target next to an extension module.
 
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 const NAME: &str = "nono-py-supervisor";
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=Cargo.toml");
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!("cargo:rerun-if-changed=crates/nono-py-exec");
     if var("CARGO_CFG_TARGET_OS") != "macos" {
@@ -36,11 +41,28 @@ fn main() {
     assert!(status.success(), "building {NAME} failed");
 
     let profile = if release { "release" } else { "debug" };
-    fs::copy(
-        target_dir.join(&target).join(profile).join(NAME),
-        out.join(NAME),
-    )
-    .expect("the supervisor must be copied to OUT_DIR");
+    let built = target_dir.join(&target).join(profile).join(NAME);
+    fs::copy(&built, out.join(NAME)).expect("the supervisor must be copied to OUT_DIR");
+
+    // Cargo lists the sources there, including those of a local `nono`. A generated
+    // source is newer than the start of this build, so it would cause another one.
+    let sources = fs::read_to_string(built.with_extension("d")).expect("cargo must list sources");
+    for source in sources_in(&sources) {
+        if !Path::new(&source).starts_with(&target_dir) {
+            println!("cargo:rerun-if-changed={source}");
+        }
+    }
+}
+
+/// The files after the colon in `<target>: <file> <file>`, where `\ ` is a space in a name.
+fn sources_in(list: &str) -> Vec<String> {
+    let files = list
+        .trim_end()
+        .split_once(": ")
+        .map_or("", |(_, files)| files);
+    let files = files.replace("\\ ", "\0");
+    let names = files.split(' ').filter(|name| !name.is_empty());
+    names.map(|name| name.replace('\0', " ")).collect()
 }
 
 fn var(name: &str) -> String {
