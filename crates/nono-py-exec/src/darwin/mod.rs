@@ -15,7 +15,7 @@ mod system;
 mod tree;
 
 #[cfg(target_os = "macos")]
-pub use acl::acl_grants_access;
+pub use acl::{ACL_REPLACEMENT, acl_grants};
 pub use api::{AuditToken, DarwinApi, DarwinError, ProcessInfo, SandboxQuery, SignalResult};
 #[cfg(target_os = "macos")]
 pub use child::{GatedChild, SupervisorError, exit_code, wait_for_exit};

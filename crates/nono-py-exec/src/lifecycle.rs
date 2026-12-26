@@ -62,7 +62,8 @@ impl fmt::Display for LifecycleError {
 
 impl std::error::Error for LifecycleError {}
 
-/// Rejects a directory where another user could replace the status.
+/// Rejects a directory where another user could replace the status, or that another
+/// user could replace itself by renaming it or one of its parents.
 pub fn check_directory(dir: &Path) -> Result<(), LifecycleError> {
     let reject = |reason: &str| Err(LifecycleError::Directory(dir.into(), reason.into()));
     let metadata = match fs::symlink_metadata(dir) {
@@ -77,30 +78,69 @@ pub fn check_directory(dir: &Path) -> Result<(), LifecycleError> {
         reject("belongs to another user")
     } else if metadata.mode() & 0o022 != 0 {
         reject("is writable by its group or by others")
+    } else if let Some(reason) = granted_by_list(dir, Grant::Anything) {
+        reject(&reason)
     } else {
-        check_access_control_list(dir)
+        let resolved = dir
+            .canonicalize()
+            .map_err(|error| LifecycleError::Io(dir.into(), error))?;
+        for parent in resolved.ancestors().skip(1) {
+            if let Some(reason) = replaceable_through(parent, user) {
+                let parent = parent.display();
+                return reject(&format!("can be replaced, because {parent} {reason}"));
+            }
+        }
+        Ok(())
     }
 }
 
+/// Why another user could rename an entry of `parent`. The entry itself must belong
+/// to `user` or to root, which holds when this accepts each directory of a path.
+fn replaceable_through(parent: &Path, user: u32) -> Option<String> {
+    let metadata = match fs::symlink_metadata(parent) {
+        Ok(metadata) => metadata,
+        Err(error) => return Some(format!("is not accessible: {error}")),
+    };
+    // With the sticky bit, only the owner of an entry or of `parent` can rename it.
+    let sticky = metadata.mode() & 0o1000 != 0;
+    if metadata.uid() != user && metadata.uid() != 0 {
+        Some("belongs to another user".into())
+    } else if metadata.mode() & 0o022 != 0 && !sticky {
+        Some("is writable by its group or by others".into())
+    } else {
+        granted_by_list(parent, Grant::Replacement)
+    }
+}
+
+/// What an access control list must not grant.
+#[derive(Clone, Copy)]
+enum Grant {
+    Anything,
+    /// Access that is enough to rename the directory or an entry of it.
+    Replacement,
+}
+
 #[cfg(target_os = "macos")]
-fn check_access_control_list(dir: &Path) -> Result<(), LifecycleError> {
-    match crate::darwin::acl_grants_access(dir) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err(LifecycleError::Directory(
-            dir.into(),
-            "has an access control list that grants access; `chmod -N` removes it".into(),
-        )),
-        Err(error) => Err(LifecycleError::Directory(
-            dir.into(),
-            format!("has an access control list that cannot be read: {error}"),
+fn granted_by_list(dir: &Path, grant: Grant) -> Option<String> {
+    let permissions = match grant {
+        Grant::Anything => u64::MAX,
+        Grant::Replacement => crate::darwin::ACL_REPLACEMENT,
+    };
+    match crate::darwin::acl_grants(dir, permissions) {
+        Ok(false) => None,
+        Ok(true) => {
+            Some("has an access control list that grants access; `chmod -N` removes it".into())
+        }
+        Err(error) => Some(format!(
+            "has an access control list that cannot be read: {error}"
         )),
     }
 }
 
 /// Only macOS uses the status file.
 #[cfg(not(target_os = "macos"))]
-fn check_access_control_list(_: &Path) -> Result<(), LifecycleError> {
-    Ok(())
+fn granted_by_list(_: &Path, _: Grant) -> Option<String> {
+    None
 }
 
 /// Owns the status file of one execution.
@@ -340,6 +380,28 @@ mod tests {
         assert!(check_directory(&dir.0.join("file")).is_err());
     }
 
+    #[test]
+    fn a_private_directory_that_others_can_move_is_rejected() {
+        let outer = Dir::new();
+        let private = outer.0.join("between/private");
+        fs::create_dir_all(&private).unwrap();
+        for path in [private.parent().unwrap(), &private] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        check_directory(&private).unwrap();
+
+        for mode in [0o777, 0o770] {
+            outer.mode(mode);
+            let error = check_directory(&private).unwrap_err().to_string();
+            let outer = outer.0.canonicalize().unwrap();
+            assert!(error.contains(&format!("{} ", outer.display())), "{error}");
+            assert!(LifecycleWriter::claim(&private, "id", SUPERVISOR).is_err());
+        }
+        // The sticky bit, as on /tmp, lets only the owner move an entry.
+        outer.mode(0o1777);
+        check_directory(&private).unwrap();
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn an_access_control_list_that_grants_access_is_rejected() {
@@ -360,5 +422,18 @@ mod tests {
 
         chmod(&["-N"]);
         check_directory(&dir.0).unwrap();
+
+        // On a parent, only the right to rename matters.
+        let private = dir.0.join("private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        chmod(&["+a", "everyone allow list,search,add_file"]);
+        check_directory(&private).unwrap();
+        for permission in ["delete", "delete_child", "writesecurity", "chown"] {
+            chmod(&["-N"]);
+            chmod(&["+a", &format!("everyone allow {permission}")]);
+            assert!(check_directory(&private).is_err(), "{permission}");
+        }
+        chmod(&["-N"]);
     }
 }
