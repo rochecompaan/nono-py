@@ -98,8 +98,8 @@ fn inaccessible(error: &io::Error) -> String {
 
 /// Makes `path` absolute. A runner uses the path as it is, so the checks of the
 /// resolved path protect it only if nobody can redirect it: not another user, and not
-/// the command, which has the same user. Links in the root directory, such as `/tmp`
-/// on macOS, belong to the system.
+/// the command, which has the same user. The only accepted links are those of macOS
+/// itself, such as `/tmp`, which lead to the same name in `/private`.
 fn without_links(path: &Path) -> Result<PathBuf, String> {
     let absolute = std::path::absolute(path).map_err(|error| inaccessible(&error))?;
     let mut current = PathBuf::new();
@@ -112,15 +112,20 @@ fn without_links(path: &Path) -> Result<PathBuf, String> {
         if !metadata.is_symlink() {
             continue;
         }
-        if current.parent() != Some(Path::new("/")) {
+        // The target is compared as text, because it must not lead to another link.
+        let target = Path::new("/private").join(name);
+        let is_alias = current.parent() == Some(Path::new("/"))
+            && fs::read_link(&current).is_ok_and(|link| Path::new("/").join(link) == target)
+            && target
+                .canonicalize()
+                .is_ok_and(|resolved| resolved == target);
+        if !is_alias {
             let link = current.display();
             return Err(format!(
                 "goes through the symbolic link {link}; use the resolved path"
             ));
         }
-        current = current
-            .canonicalize()
-            .map_err(|error| inaccessible(&error))?;
+        current = target;
     }
     Ok(current)
 }
@@ -424,6 +429,24 @@ mod tests {
         // The sticky bit, as on /tmp, lets only the owner move an entry.
         outer.mode(0o1777);
         resolve_directory(&private).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_link_into_private_is_accepted_in_the_root_directory() {
+        let dir = PathBuf::from(format!("/tmp/nono-alias-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let resolved = resolve_directory(&dir);
+        fs::remove_dir(&dir).unwrap();
+        let expected = Path::new("/private").join(dir.strip_prefix("/").unwrap());
+        assert_eq!(resolved.unwrap(), expected);
+
+        // This link leads to /System/Volumes/Data/home. A test cannot create a link in /.
+        assert!(fs::symlink_metadata("/home").unwrap().is_symlink());
+        let error = resolve_directory(Path::new("/home")).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("use the resolved path"), "{error}");
     }
 
     #[test]

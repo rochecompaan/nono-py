@@ -343,8 +343,9 @@ Each parent directory must belong to the current user or to root, and must not b
 writable by its group or by others unless it has the sticky bit, as `/tmp` does.
 Otherwise another user could put a different directory in its place, so
 `sandboxed_exec()` raises `ValueError`. It also rejects a path that contains `..` or
-a symbolic link, except for the links of macOS itself, such as `/tmp`. Pass
-`os.path.realpath(directory)`, and use the same path in the runner.
+a symbolic link, except for the links of macOS itself into `/private`: `/tmp`,
+`/var`, and `/etc`. Pass `os.path.realpath(directory)`, and use the same path in
+the runner.
 
 The supervisor replaces `status.json` in one step at each change:
 
