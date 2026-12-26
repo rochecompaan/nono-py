@@ -142,12 +142,11 @@ fn exchange(control: &mut Peer, request: &ExecutionRequest) -> Result<i32, Clien
                 started = Some(child);
                 continue;
             }
-            // Only a command that has started can need a cleanup.
             Ok(Some(SupervisorMessage::Finished {
                 exit_code,
                 cleanup,
                 error,
-            })) if started.is_some() || cleanup == CleanupOutcome::NotStarted => {
+            })) if is_expected(started.is_some(), &cleanup, error.as_deref()) => {
                 return interpret(exit_code, cleanup, error);
             }
             Ok(Some(message)) => format!("unexpected message {message:?}"),
@@ -163,6 +162,16 @@ fn exchange(control: &mut Peer, request: &ExecutionRequest) -> Result<i32, Clien
                 recover(request, child)
             )),
         });
+    }
+}
+
+/// Whether the supervisor can send this result in this phase.
+fn is_expected(started: bool, cleanup: &CleanupOutcome, error: Option<&str>) -> bool {
+    match cleanup {
+        // `Started` precedes the last checks. A failure of these keeps the gate closed,
+        // but the setup can no longer end with an exit code.
+        CleanupOutcome::NotStarted => !started || error.is_some(),
+        CleanupOutcome::Complete | CleanupOutcome::Incomplete { .. } => started,
     }
 }
 
