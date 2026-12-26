@@ -302,7 +302,7 @@ fn check_status_is_protected(api: &SystemApi, pid: i32, dir: &Path) -> Result<()
     })?;
     // The query needs an existing file. The command cannot run yet.
     let next = dir.join(NEXT_FILE);
-    File::create_new(&next)?;
+    File::create_new(&next).map_err(|error| LifecycleError::Io(next.clone(), error))?;
     let result = check(&next, |path| SandboxQuery::FileChange(path));
     std::fs::remove_file(&next)?;
     result?;

@@ -150,21 +150,23 @@ impl LifecycleWriter {
     ) -> Result<(), LifecycleError> {
         let target = self.dir.join(STATUS_FILE);
         let temporary = self.dir.join(temporary);
-        let write = || {
-            let document = serde_json::to_vec(&self.status)?;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(&document)?;
-            place(&temporary, &target)
-        };
-        write().map_err(|error| {
+        let document = serde_json::to_vec(&self.status)
+            .map_err(|error| LifecycleError::Io(target.clone(), error.into()))?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|error| LifecycleError::Io(temporary.clone(), error))?;
+        // From here on the temporary file is this writer's own and can be removed.
+        let result = file
+            .write_all(&document)
+            .and_then(|()| place(&temporary, &target));
+        result.map_err(|error| {
             let _ = fs::remove_file(&temporary);
             match error.kind() {
-                io::ErrorKind::AlreadyExists => LifecycleError::AlreadyClaimed(target.clone()),
-                _ => LifecycleError::Io(target.clone(), error),
+                io::ErrorKind::AlreadyExists => LifecycleError::AlreadyClaimed(target),
+                _ => LifecycleError::Io(target, error),
             }
         })
     }
@@ -264,6 +266,20 @@ mod tests {
         ));
         assert_eq!(fs::read(dir.0.join(STATUS_FILE)).unwrap(), b"runner");
         assert_eq!(dir.files(), 1);
+    }
+
+    #[test]
+    fn a_file_of_someone_else_survives_a_failed_write() {
+        let dir = Dir::new();
+        let mut writer = LifecycleWriter::claim(&dir.0, "id", SUPERVISOR).unwrap();
+        let next = dir.0.join(NEXT_FILE);
+        fs::write(&next, "other").unwrap();
+        let error = writer
+            .write(LifecycleState::Failed, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(NEXT_FILE), "{error}");
+        assert_eq!(fs::read(next).unwrap(), b"other");
     }
 
     #[test]
