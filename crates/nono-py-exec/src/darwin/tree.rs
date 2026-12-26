@@ -1,11 +1,11 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    thread,
+    fmt, thread,
     time::{Duration, Instant},
 };
 
 use super::{DarwinApi, DarwinError, Membership, SignalResult};
-use crate::protocol::{CleanupOutcome, ProcessIdentity};
+use crate::protocol::{ProcessIdentity, describe_incomplete};
 
 const PASS_INTERVAL: Duration = Duration::from_millis(5);
 /// Each `exec` between reading and using a token costs one try.
@@ -23,6 +23,22 @@ pub struct CommandTree<'a, A> {
     harmless: BTreeSet<u64>,
     /// Listed PIDs that the last scan could not read.
     unreadable: BTreeSet<i32>,
+}
+
+/// A cleanup that could not prove that every member is gone.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Incomplete {
+    /// The PIDs of the members that were alive when last seen.
+    pub remaining: Vec<i32>,
+    /// The first error of the last pass.
+    pub cause: Option<DarwinError>,
+}
+
+impl fmt::Display for Incomplete {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cause = self.cause.as_ref().map(ToString::to_string);
+        f.write_str(&describe_incomplete(&self.remaining, cause.as_deref()))
+    }
 }
 
 struct Scan {
@@ -93,22 +109,12 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
     /// Stops and kills every member. Makes two attempts of at most `attempt` each.
     ///
     /// `reap` runs once per pass so that the owner can reap its direct child.
-    pub fn cleanup(
-        &mut self,
-        attempt: Duration,
-        reap: &mut dyn FnMut(),
-    ) -> Result<CleanupOutcome, DarwinError> {
-        match self.attempt(attempt, reap) {
-            Ok(CleanupOutcome::Complete) => Ok(CleanupOutcome::Complete),
-            _ => self.attempt(attempt, reap),
-        }
+    pub fn cleanup(&mut self, attempt: Duration, reap: &mut dyn FnMut()) -> Result<(), Incomplete> {
+        self.attempt(attempt, reap)
+            .or_else(|_| self.attempt(attempt, reap))
     }
 
-    fn attempt(
-        &mut self,
-        limit: Duration,
-        reap: &mut dyn FnMut(),
-    ) -> Result<CleanupOutcome, DarwinError> {
+    fn attempt(&mut self, limit: Duration, reap: &mut dyn FnMut()) -> Result<(), Incomplete> {
         let deadline = Instant::now() + limit;
         self.freeze(deadline);
         loop {
@@ -125,21 +131,21 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
 
             let clean = scan.is_some_and(|scan| scan.found.is_empty() && scan.conclusive);
             if was_empty && clean && error.is_none() {
-                return Ok(CleanupOutcome::Complete);
+                return Ok(());
             }
             if Instant::now() >= deadline {
-                return match error {
-                    Some(error) => Err(error),
-                    None if self.members.is_empty() => Err(DarwinError::new(
+                if error.is_none() && self.members.is_empty() {
+                    error = Some(DarwinError::new(
                         "cleanup",
                         None,
                         "processes kept exiting during each check, so a process of the \
                          command may remain",
-                    )),
-                    None => Ok(CleanupOutcome::Incomplete {
-                        remaining: self.members.values().map(|member| member.pid).collect(),
-                    }),
-                };
+                    ));
+                }
+                return Err(Incomplete {
+                    remaining: self.members.values().map(|member| member.pid).collect(),
+                    cause: error,
+                });
             }
             thread::sleep(PASS_INTERVAL);
         }
@@ -314,16 +320,12 @@ mod tests {
         CommandTree::attach(api, Membership::new(ID), root).unwrap()
     }
 
-    fn cleanup(api: &FakeApi, root: i32) -> Result<CleanupOutcome, DarwinError> {
+    fn cleanup(api: &FakeApi, root: i32) -> Result<(), Incomplete> {
         cleanup_within(GENEROUS, api, root)
     }
 
     /// Cleans up and reaps the root, as the supervisor does.
-    fn cleanup_within(
-        limit: Duration,
-        api: &FakeApi,
-        root: i32,
-    ) -> Result<CleanupOutcome, DarwinError> {
+    fn cleanup_within(limit: Duration, api: &FakeApi, root: i32) -> Result<(), Incomplete> {
         attach(api, root).cleanup(limit, &mut || {
             api.processes
                 .borrow_mut()
@@ -345,7 +347,7 @@ mod tests {
         for _ in 0..3 {
             api.spawn(member());
         }
-        assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+        assert_eq!(cleanup(&api, root), Ok(()));
         assert_eq!(live(&api), [bystander]);
         let signals: Vec<i32> = api.delivered.borrow().iter().map(|(_, s)| *s).collect();
         assert_eq!(signals[..4], [libc::SIGSTOP; 4]);
@@ -360,7 +362,7 @@ mod tests {
         api.change(root, |p| p.forks_left = 1);
         let busy = api.spawn(member());
         api.change(busy, |p| p.forks_left = 6);
-        assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+        assert_eq!(cleanup(&api, root), Ok(()));
         assert_eq!(live(&api), [bystander]);
         assert!(api.processes.borrow().len() > 3, "nothing forked");
     }
@@ -372,7 +374,7 @@ mod tests {
         api.after(Call::UserPids, 3, |api| {
             api.spawn(member());
         });
-        assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+        assert_eq!(cleanup(&api, root), Ok(()));
         assert_eq!(live(&api), [0; 0]);
     }
 
@@ -411,7 +413,7 @@ mod tests {
                     }
                 });
             }
-            assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+            assert_eq!(cleanup(&api, root), Ok(()));
             assert_eq!(live(&api), [0; 0], "reaped: {reaped}");
             assert_ne!(relay.get(), 0);
         }
@@ -432,7 +434,7 @@ mod tests {
         let zombie = api.spawn(Sandbox::None);
         api.change(zombie, |p| p.info.zombie = true);
         let root = api.spawn(member());
-        assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+        assert_eq!(cleanup(&api, root), Ok(()));
     }
 
     #[test]
@@ -443,7 +445,7 @@ mod tests {
         api.after(Call::SandboxDenies, 4, move |api| {
             api.spawn_at(child, Sandbox::None);
         });
-        assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+        assert_eq!(cleanup(&api, root), Ok(()));
         assert_eq!(live(&api), [child]);
         assert_eq!(api.processes.borrow()[&child].signals, [0; 0]);
     }
@@ -460,7 +462,7 @@ mod tests {
                 api.change(child, |p| p.kills_ignored = 0);
             }
         });
-        assert_eq!(outcome, Ok(CleanupOutcome::Complete));
+        assert_eq!(outcome, Ok(()));
         assert!(started.elapsed() > ATTEMPT);
     }
 
@@ -482,10 +484,7 @@ mod tests {
                 api.spawn_at(child, Sandbox::None);
             });
             let mut old = attach(&api, root);
-            assert_eq!(
-                old.cleanup(GENEROUS, &mut || {}),
-                Ok(CleanupOutcome::Complete)
-            );
+            assert_eq!(old.cleanup(GENEROUS, &mut || {}), Ok(()));
             let process = &api.processes.borrow()[&child];
             assert_eq!(process.signals, [0; 0], "reused after token {calls}");
             assert!(!process.info.zombie);
@@ -523,7 +522,7 @@ mod tests {
         for calls in 1..=4 {
             api.after(Call::AuditToken, calls, move |api| api.exec(root));
         }
-        assert_eq!(cleanup(&api, root), Ok(CleanupOutcome::Complete));
+        assert_eq!(cleanup(&api, root), Ok(()));
         assert_eq!(live(&api), [0; 0]);
     }
 
@@ -539,10 +538,7 @@ mod tests {
             } else {
                 api.change(root, |p| p.info.zombie = true);
             }
-            assert_eq!(
-                tree.cleanup(GENEROUS, &mut || {}),
-                Ok(CleanupOutcome::Complete)
-            );
+            assert_eq!(tree.cleanup(GENEROUS, &mut || {}), Ok(()));
             assert!(api.processes.borrow()[&child].info.zombie);
         }
     }
@@ -557,10 +553,7 @@ mod tests {
         // The PID of the root now belongs to another process.
         api.spawn_at(root, Sandbox::None);
         let mut tree = CommandTree::recover(&api, Membership::new(ID), identity);
-        assert_eq!(
-            tree.cleanup(GENEROUS, &mut || {}),
-            Ok(CleanupOutcome::Complete)
-        );
+        assert_eq!(tree.cleanup(GENEROUS, &mut || {}), Ok(()));
         assert_eq!(live(&api), [bystander, root]);
     }
 
@@ -573,23 +566,27 @@ mod tests {
         let started = Instant::now();
         assert_eq!(
             cleanup_within(ATTEMPT, &api, root),
-            Ok(CleanupOutcome::Incomplete {
-                remaining: vec![child]
+            Err(Incomplete {
+                remaining: vec![child],
+                cause: None
             })
         );
         assert!(started.elapsed() >= ATTEMPT * 2);
     }
 
     #[test]
-    fn one_failure_does_not_protect_the_other_members() {
+    fn a_failure_neither_protects_nor_hides_the_other_members() {
         let api = FakeApi::default();
         let root = api.spawn(member());
-        let broken = api.spawn(member());
-        api.change(broken, |p| p.token_fails = true);
+        let broken = [api.spawn(member()), api.spawn(member())];
+        for pid in broken {
+            api.change(pid, |p| p.token_fails = true);
+        }
         api.spawn(member());
-        let error = cleanup_within(ATTEMPT, &api, root).unwrap_err();
-        assert_eq!(error.pid, Some(broken));
-        assert_eq!(live(&api), [broken]);
+        let incomplete = cleanup_within(ATTEMPT, &api, root).unwrap_err();
+        assert_eq!(live(&api), broken);
+        assert_eq!(incomplete.remaining, broken);
+        assert_eq!(incomplete.cause.unwrap().pid, Some(broken[0]));
     }
 
     #[test]

@@ -22,4 +22,4 @@ pub use child::{GatedChild, SupervisorError, exit_code, wait_for_exit};
 pub use membership::Membership;
 #[cfg(target_os = "macos")]
 pub use system::SystemApi;
-pub use tree::{CommandTree, kill_if_stopped};
+pub use tree::{CommandTree, Incomplete, kill_if_stopped};

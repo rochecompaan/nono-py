@@ -16,8 +16,8 @@ use std::{
 
 use crate::{
     darwin::{
-        CommandTree, DarwinApi, DarwinError, GatedChild, Membership, SandboxQuery, SupervisorError,
-        SystemApi, exit_code, wait_for_exit,
+        CommandTree, DarwinApi, DarwinError, GatedChild, Incomplete, Membership, SandboxQuery,
+        SupervisorError, SystemApi, exit_code, wait_for_exit,
     },
     lifecycle::{LifecycleError, LifecycleState, LifecycleWriter, NEXT_FILE, STATUS_FILE},
     peer::{Event, Peer},
@@ -228,11 +228,13 @@ impl<'a> Running<'a> {
             ),
         };
         let (cleanup, error) = match cleanup {
-            Ok(cleanup) => (cleanup, wait_error),
-            Err(error) => (
-                CleanupOutcome::Incomplete { remaining: vec![] },
-                Some(error.to_string()),
-            ),
+            Ok(()) => (CleanupOutcome::Complete, wait_error),
+            Err(Incomplete { remaining, cause }) => {
+                let cause = cause.map(|cause| cause.to_string());
+                let errors: Vec<_> = wait_error.into_iter().chain(cause).collect();
+                let error = (!errors.is_empty()).then(|| errors.join("; "));
+                (CleanupOutcome::Incomplete { remaining }, error)
+            }
         };
         SupervisorMessage::Finished {
             exit_code,

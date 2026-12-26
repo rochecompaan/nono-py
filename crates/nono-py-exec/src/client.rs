@@ -174,16 +174,16 @@ fn interpret(
 
 /// Does the work of a supervisor that died, and describes the result.
 fn recover(request: &ExecutionRequest, child: ProcessIdentity) -> String {
-    let outcome = SystemApi::load().and_then(|api| {
-        CommandTree::recover(&api, Membership::new(&request.execution_id), child)
-            .cleanup(CLEANUP_ATTEMPT, &mut || {})
-    });
-    match outcome {
-        Ok(CleanupOutcome::Incomplete { remaining }) => {
-            format!("processes {remaining:?} of the command remain")
-        }
-        Ok(_) => "all processes of the command were stopped".into(),
-        Err(error) => format!("processes of the command may remain: {error}"),
+    let may_remain =
+        |error: &dyn fmt::Display| format!("processes of the command may remain: {error}");
+    let api = match SystemApi::load() {
+        Ok(api) => api,
+        Err(error) => return may_remain(&error),
+    };
+    let membership = Membership::new(&request.execution_id);
+    match CommandTree::recover(&api, membership, child).cleanup(CLEANUP_ATTEMPT, &mut || {}) {
+        Ok(()) => "all processes of the command were stopped".into(),
+        Err(incomplete) => may_remain(&incomplete),
     }
 }
 
