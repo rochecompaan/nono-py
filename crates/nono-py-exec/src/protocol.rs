@@ -74,6 +74,16 @@ pub enum CleanupOutcome {
     Incomplete { remaining: Vec<i32> },
 }
 
+/// The reason for [`CleanupOutcome::Incomplete`]. `cause` is an error that came with
+/// it and must not hide the processes.
+pub fn describe_incomplete(remaining: &[i32], cause: Option<&str>) -> String {
+    match (remaining, cause) {
+        (_, None) => format!("processes {remaining:?} remain"),
+        ([], Some(cause)) => cause.into(),
+        (_, Some(cause)) => format!("processes {remaining:?} remain; {cause}"),
+    }
+}
+
 #[derive(Debug)]
 pub enum ProtocolError {
     Io(io::Error),
@@ -254,6 +264,15 @@ mod tests {
                 "{length} bytes"
             );
         }
+    }
+
+    #[test]
+    fn a_cause_does_not_hide_the_remaining_processes() {
+        let text = describe_incomplete(&[7, 8], Some("the caller has exited"));
+        assert_eq!(text, "processes [7, 8] remain; the caller has exited");
+        assert_eq!(describe_incomplete(&[7], None), "processes [7] remain");
+        // The cleanup itself failed, so it is not known what remains.
+        assert_eq!(describe_incomplete(&[], Some("no list")), "no list");
     }
 
     #[test]

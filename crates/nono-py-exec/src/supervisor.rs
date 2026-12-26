@@ -21,7 +21,10 @@ use crate::{
     },
     lifecycle::{LifecycleError, LifecycleState, LifecycleWriter, NEXT_FILE, STATUS_FILE},
     peer::{Event, Peer},
-    protocol::{CleanupOutcome, ExecutionRequest, SupervisorMessage, read_message, write_message},
+    protocol::{
+        CleanupOutcome, ExecutionRequest, SupervisorMessage, describe_incomplete, read_message,
+        write_message,
+    },
 };
 
 const CONTROL_DESCRIPTOR: i32 = 3;
@@ -112,9 +115,7 @@ fn write_result(
             writer.write(LifecycleState::Succeeded, None, None)
         }
         CleanupOutcome::Incomplete { remaining } => {
-            let reason = error
-                .clone()
-                .unwrap_or_else(|| format!("processes remain: {remaining:?}"));
+            let reason = describe_incomplete(remaining, error.as_deref());
             writer.write(LifecycleState::Failed, None, Some(&reason))
         }
     }

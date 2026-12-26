@@ -21,7 +21,7 @@ use crate::{
     peer::Peer,
     protocol::{
         CleanupOutcome, ExecutionRequest, ProcessIdentity, ProtocolError, SupervisorMessage,
-        read_message, write_message,
+        describe_incomplete, read_message, write_message,
     },
 };
 
@@ -157,7 +157,7 @@ fn interpret(
     match (cleanup, error, exit_code) {
         (CleanupOutcome::Incomplete { remaining }, error, _) => Err(ClientError(format!(
             "the command could not be stopped completely: {}",
-            error.unwrap_or_else(|| format!("processes {remaining:?} remain"))
+            describe_incomplete(&remaining, error.as_deref())
         ))),
         (CleanupOutcome::NotStarted, Some(error), _) => {
             Err(ClientError(format!("the command did not start: {error}")))
