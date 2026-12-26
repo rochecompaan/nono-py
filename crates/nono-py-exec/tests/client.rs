@@ -165,8 +165,10 @@ fn replies_in_the_wrong_order_are_an_error() {
     let dir = TempDir::new("client-order");
     let incomplete =
         r#"{"finished":{"exit_code":5,"cleanup":{"incomplete":{"remaining":[7]}},"error":null}}"#;
+    let setup_exit = r#"{"finished":{"exit_code":5,"cleanup":"not_started","error":null}}"#;
     for messages in [
         &[FINISHED][..],
+        &[STARTED, setup_exit],
         &[incomplete],
         &[STARTED, STARTED, FINISHED],
     ] {

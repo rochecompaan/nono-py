@@ -426,6 +426,24 @@ mod tests {
         resolve_directory(&private).unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_link_into_private_is_accepted_in_the_root_directory() {
+        let dir = PathBuf::from(format!("/tmp/nono-alias-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let resolved = resolve_directory(&dir);
+        fs::remove_dir(&dir).unwrap();
+        let expected = Path::new("/private").join(dir.strip_prefix("/").unwrap());
+        assert_eq!(resolved.unwrap(), expected);
+
+        // This link leads to /System/Volumes/Data/home. A test cannot create a link in /.
+        assert!(fs::symlink_metadata("/home").unwrap().is_symlink());
+        let error = resolve_directory(Path::new("/home")).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("use the resolved path"), "{error}");
+    }
+
     #[test]
     fn a_path_that_can_be_redirected_is_rejected() {
         let private = Dir::new();

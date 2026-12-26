@@ -1,0 +1,24 @@
+name: Spike
+on:
+  push:
+    branches: ["spike/**"]
+permissions:
+  contents: read
+jobs:
+  red:
+    runs-on: ${{ matrix.os }}
+    strategy: {fail-fast: false, matrix: {os: [macos-15-intel, macos-latest]}}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7 # stable
+      - run: cargo test -p nono-py-exec --no-fail-fast
+      - if: ${{ !cancelled() }}
+        run: |
+          python -m venv .venv && source .venv/bin/activate
+          pip install maturin pytest
+          maturin develop
+          pytest tests/test_darwin_lifecycle.py -v -o faulthandler_timeout=60
