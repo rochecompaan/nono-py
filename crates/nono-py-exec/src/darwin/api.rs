@@ -25,11 +25,13 @@ pub enum SignalResult {
 #[derive(Debug, Clone, Copy)]
 pub enum SandboxQuery<'a> {
     MachLookup(&'a str),
-    /// Any way to write, create, or remove the file at this resolved path. The file
-    /// must exist, because macOS reports a missing file as denied.
+    /// Any way to write or create the file at this resolved path, and everything in
+    /// [`Self::FileReplace`]. The file must exist, because macOS reports a missing
+    /// file as denied.
     FileChange(&'a str),
-    /// Removal or renaming of the file or directory at this resolved path.
-    FileRemove(&'a str),
+    /// Any way to put something else at this resolved path, or to let another user do
+    /// that: removal, renaming, or a change of the owner or the permissions.
+    FileReplace(&'a str),
 }
 
 /// The kernel operations that supervision needs. `None` means that the process is

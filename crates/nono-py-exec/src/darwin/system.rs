@@ -213,11 +213,23 @@ impl DarwinApi for SystemApi {
                     c"file-write-data",
                     c"file-write-create",
                     c"file-write-unlink",
+                    c"file-write-mode",
+                    c"file-write-acl",
+                    c"file-write-owner",
                 ],
                 SANDBOX_FILTER_PATH,
                 path,
             ),
-            SandboxQuery::FileRemove(path) => (&[c"file-write-unlink"], SANDBOX_FILTER_PATH, path),
+            SandboxQuery::FileReplace(path) => (
+                &[
+                    c"file-write-unlink",
+                    c"file-write-mode",
+                    c"file-write-acl",
+                    c"file-write-owner",
+                ],
+                SANDBOX_FILTER_PATH,
+                path,
+            ),
         };
         let value = CString::new(value)
             .map_err(|error| DarwinError::new("sandbox_check", Some(pid), error.to_string()))?;

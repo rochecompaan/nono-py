@@ -249,6 +249,32 @@ fn a_policy_that_protects_only_the_status_file_prevents_the_start() {
 }
 
 #[test]
+fn a_policy_that_allows_any_way_to_replace_the_status_prevents_the_start() {
+    let scene = Scene::new("replaceable");
+    let dir = scene.status.0.display();
+    let status = scene.status.path(STATUS_FILE);
+    let mut accepted = Vec::new();
+    for operation in ["unlink", "mode", "acl", "owner"] {
+        for path in [dir.to_string(), status.display().to_string()] {
+            let rule = format!("(allow file-write-{operation} (literal \"{path}\"))");
+            let mut request = scene.request();
+            change_policy(&mut request, |mut caps| {
+                caps.add_platform_rule(&rule).unwrap();
+                caps
+            });
+            let mut supervisor = Supervisor::start(&request);
+            let message = supervisor.next();
+            if !format!("{message:?}").contains("lets the command change") {
+                accepted.push(format!("{rule}: {message:?}"));
+            }
+            drop(supervisor);
+            let _ = fs::remove_file(&status);
+        }
+    }
+    assert!(accepted.is_empty(), "{accepted:#?}");
+}
+
+#[test]
 fn the_command_cannot_link_the_status_into_its_own_directory() {
     let scene = Scene::new("linked");
     let link = scene.work.path("link");

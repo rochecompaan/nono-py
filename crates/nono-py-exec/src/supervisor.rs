@@ -294,7 +294,8 @@ fn wait_for_setup(caller: &Peer, ready: RawFd) -> Result<(), SupervisorError> {
 }
 
 /// The command must not be able to report its own cleanup: it must not change the
-/// status, or the file that replaces it, or move the directory that contains them.
+/// status, or the file that replaces it. It must also not move the directory that
+/// contains them, or change permissions so that another user can.
 fn check_status_is_protected(api: &SystemApi, pid: i32, dir: &Path) -> Result<(), SupervisorError> {
     let check = |path: &Path, query: fn(&str) -> SandboxQuery<'_>| {
         let name = path.to_str().ok_or_else(|| {
@@ -317,7 +318,7 @@ fn check_status_is_protected(api: &SystemApi, pid: i32, dir: &Path) -> Result<()
     std::fs::remove_file(&next)?;
     result?;
     for directory in dir.ancestors().filter(|path| path.parent().is_some()) {
-        check(directory, |path| SandboxQuery::FileRemove(path))?;
+        check(directory, |path| SandboxQuery::FileReplace(path))?;
     }
     Ok(())
 }
