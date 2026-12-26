@@ -27,6 +27,7 @@ pub struct FakeProcess {
     pub kills_ignored: u32,
     pub signals: Vec<i32>,
     pub token_fails: bool,
+    pub query_fails: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +98,7 @@ impl FakeApi {
             kills_ignored: 0,
             signals: Vec::new(),
             token_fails: false,
+            query_fails: false,
         };
         self.processes.borrow_mut().insert(pid, process);
     }
@@ -204,6 +206,14 @@ impl DarwinApi for FakeApi {
         pid: i32,
         query: SandboxQuery<'_>,
     ) -> Result<Option<bool>, DarwinError> {
+        if self
+            .processes
+            .borrow()
+            .get(&pid)
+            .is_some_and(|p| p.query_fails)
+        {
+            return Err(DarwinError::new("sandbox_check", Some(pid), "injected"));
+        }
         let answer = self
             .processes
             .borrow()

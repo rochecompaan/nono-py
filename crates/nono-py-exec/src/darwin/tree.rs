@@ -47,6 +47,8 @@ struct Scan {
     /// Whether every listed process was accounted for. A process that exits between
     /// the listing and its examination can leave a child that is not in the listing.
     conclusive: bool,
+    /// The first error. The other processes were examined all the same.
+    error: Option<DarwinError>,
 }
 
 enum Examined {
@@ -122,16 +124,18 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
             // A member that was alive when the scan started could have forked behind
             // it, so only a scan without live members can prove that none remain.
             let was_empty = self.members.is_empty();
-            let mut error = None;
-            let scan = record(&mut error, self.scan());
+            let Scan {
+                found,
+                conclusive,
+                mut error,
+            } = self.scan();
             for member in self.members.values() {
                 record(&mut error, send(self.api, member, libc::SIGKILL));
             }
             reap();
             record(&mut error, self.forget_dead());
 
-            let clean = scan.is_some_and(|scan| scan.found.is_empty() && scan.conclusive);
-            if was_empty && clean && error.is_none() {
+            if was_empty && found.is_empty() && conclusive && error.is_none() {
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -164,21 +168,24 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
             if Instant::now() >= deadline {
                 return;
             }
-            stopping = self.scan().map(|scan| scan.found).unwrap_or_default();
+            stopping = self.scan().found;
         }
     }
 
     /// Adds the live members that are not known yet. One process that cannot be
     /// examined does not hide the others.
-    fn scan(&mut self) -> Result<Scan, DarwinError> {
-        let mut error = None;
+    fn scan(&mut self) -> Scan {
         let mut scan = Scan {
             found: Vec::new(),
             conclusive: true,
+            error: None,
+        };
+        let Some(pids) = record(&mut scan.error, self.api.user_pids()) else {
+            return scan;
         };
         let mut unreadable = BTreeSet::new();
-        for pid in self.api.user_pids()? {
-            match record(&mut error, self.examine(pid, &mut unreadable)) {
+        for pid in pids {
+            match record(&mut scan.error, self.examine(pid, &mut unreadable)) {
                 Some(Examined::Member(member)) => {
                     self.members.insert(member.unique_id, member);
                     scan.found.push(member);
@@ -188,11 +195,7 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
             }
         }
         self.unreadable = unreadable;
-        match error {
-            // New members must reach the caller, and the next pass repeats the error.
-            Some(error) if scan.found.is_empty() => Err(error),
-            _ => Ok(scan),
-        }
+        scan
     }
 
     fn examine(
@@ -588,6 +591,21 @@ mod tests {
         assert_eq!(live(&api), broken);
         assert_eq!(incomplete.remaining, broken);
         assert_eq!(incomplete.cause.unwrap().pid, Some(broken[0]));
+    }
+
+    #[test]
+    fn the_last_pass_reports_an_error_that_came_with_a_new_member() {
+        let api = FakeApi::default();
+        let root = api.spawn(member());
+        let mut tree = attach(&api, root);
+        let broken = api.spawn(Sandbox::None);
+        api.change(broken, |p| p.query_fails = true);
+        api.spawn(member());
+        // Without time, there is only one pass.
+        let incomplete = tree.attempt(Duration::ZERO, &mut || {}).unwrap_err();
+        assert_eq!(live(&api), [broken]);
+        assert_eq!(incomplete.remaining, [0; 0]);
+        assert_eq!(incomplete.cause.unwrap().pid, Some(broken));
     }
 
     #[test]
