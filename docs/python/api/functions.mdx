@@ -243,7 +243,9 @@ unsandboxed. The child receives only the capabilities in `caps`.
 </ParamField>
 
 <ParamField path="lifecycle_dir" type="str | None">
-  macOS only. A private directory where the supervisor writes `status.json`. See
+  macOS only. A private directory where the supervisor writes `status.json`. It
+  must belong to you, and neither its mode nor an access control list may let
+  another user write in it. See
   [Cleanup status for another process](#cleanup-status-for-another-process).
 </ParamField>
 

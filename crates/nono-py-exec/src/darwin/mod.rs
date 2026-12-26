@@ -2,6 +2,8 @@
 //!
 //! The logic depends only on [`DarwinApi`], so its tests run on every system.
 
+#[cfg(target_os = "macos")]
+mod acl;
 mod api;
 #[cfg(target_os = "macos")]
 mod child;
@@ -12,6 +14,8 @@ mod membership;
 mod system;
 mod tree;
 
+#[cfg(target_os = "macos")]
+pub use acl::acl_grants_access;
 pub use api::{AuditToken, DarwinApi, DarwinError, ProcessInfo, SandboxQuery, SignalResult};
 #[cfg(target_os = "macos")]
 pub use child::{GatedChild, SupervisorError, exit_code, wait_for_exit};

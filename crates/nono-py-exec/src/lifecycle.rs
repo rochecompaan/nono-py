@@ -78,8 +78,29 @@ pub fn check_directory(dir: &Path) -> Result<(), LifecycleError> {
     } else if metadata.mode() & 0o022 != 0 {
         reject("is writable by its group or by others")
     } else {
-        Ok(())
+        check_access_control_list(dir)
     }
+}
+
+#[cfg(target_os = "macos")]
+fn check_access_control_list(dir: &Path) -> Result<(), LifecycleError> {
+    match crate::darwin::acl_grants_access(dir) {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(LifecycleError::Directory(
+            dir.into(),
+            "has an access control list that grants access; `chmod -N` removes it".into(),
+        )),
+        Err(error) => Err(LifecycleError::Directory(
+            dir.into(),
+            format!("has an access control list that cannot be read: {error}"),
+        )),
+    }
+}
+
+/// Only macOS uses the status file.
+#[cfg(not(target_os = "macos"))]
+fn check_access_control_list(_: &Path) -> Result<(), LifecycleError> {
+    Ok(())
 }
 
 /// Owns the status file of one execution.
@@ -317,5 +338,27 @@ mod tests {
         assert!(check_directory(&dir.0.join("missing")).is_err());
         fs::write(dir.0.join("file"), "").unwrap();
         assert!(check_directory(&dir.0.join("file")).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_access_control_list_that_grants_access_is_rejected() {
+        let dir = Dir::new();
+        let chmod = |arguments: &[&str]| {
+            let mut command = std::process::Command::new("/bin/chmod");
+            let status = command.args(arguments).arg(&dir.0).status().unwrap();
+            assert!(status.success(), "{arguments:?}");
+        };
+        // Home directories have this entry by default.
+        chmod(&["+a", "everyone deny delete"]);
+        check_directory(&dir.0).unwrap();
+
+        chmod(&["+a", "everyone allow add_file,delete_child"]);
+        assert!(check_directory(&dir.0).is_err());
+        assert!(LifecycleWriter::claim(&dir.0, "id", SUPERVISOR).is_err());
+        assert_eq!(dir.files(), 0);
+
+        chmod(&["-N"]);
+        check_directory(&dir.0).unwrap();
     }
 }
