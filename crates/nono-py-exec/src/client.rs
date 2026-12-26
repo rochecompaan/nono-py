@@ -5,6 +5,7 @@ use std::{
     fmt,
     fs::File,
     io, mem,
+    net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream},
@@ -74,7 +75,7 @@ pub fn execute(supervisor: &Path, mut request: ExecutionRequest) -> Result<Outpu
     let stdout = OutputReader::start(running.stdout).map_err(failed)?;
     let stderr = OutputReader::start(running.stderr).map_err(failed)?;
 
-    let result = converse(running.control, running.process.0, &request);
+    let result = converse(running.control, running.process.pid, &request);
     drop(running.process);
 
     let deadline = Instant::now() + OUTPUT_DEADLINE;
@@ -100,8 +101,7 @@ pub fn execute(supervisor: &Path, mut request: ExecutionRequest) -> Result<Outpu
     }
 }
 
-/// Sends the request and returns the exit code of the command. It closes the
-/// control socket in all cases, because a supervisor can wait for that.
+/// Sends the request and returns the exit code of the command.
 fn converse(
     control: UnixStream,
     supervisor: i32,
@@ -188,21 +188,26 @@ fn recover(request: &ExecutionRequest, child: ProcessIdentity) -> String {
 }
 
 struct Running {
-    /// Before `process`, so that it is dropped first.
     control: UnixStream,
     process: Process,
     stdout: io::PipeReader,
     stderr: io::PipeReader,
 }
 
-/// Reaps the supervisor on drop. Close the control socket first: the supervisor
-/// then stops the command and exits.
-struct Process(i32);
+/// Ends the conversation and reaps the supervisor on drop. A supervisor that still
+/// works stops the command first.
+struct Process {
+    pid: i32,
+    control: UnixStream,
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
+        // Closing is not enough: a fork of the application can hold a copy of the
+        // socket. This fails when the supervisor has already closed its end.
+        let _ = self.control.shutdown(Shutdown::Both);
         // This fails when other code in the application reaped the process.
-        let _ = wait_for_exit(self.0);
+        let _ = wait_for_exit(self.pid);
     }
 }
 
@@ -220,6 +225,7 @@ fn spawn(supervisor: &Path) -> io::Result<Running> {
         duplicate(File::open("/dev/null")?.as_raw_fd())?
     };
     let (control, their_control) = UnixStream::pair()?;
+    let process_control = control.try_clone()?;
     let (stdout, their_stdout) = io::pipe()?;
     let (stderr, their_stderr) = io::pipe()?;
     let descriptors = [
@@ -237,7 +243,10 @@ fn spawn(supervisor: &Path) -> io::Result<Running> {
     let environment = home.as_deref().map_or(ptr::null(), CStr::as_ptr);
     let pid = posix_spawn(&program, &actions, &attributes, environment)?;
     Ok(Running {
-        process: Process(pid),
+        process: Process {
+            pid,
+            control: process_control,
+        },
         control,
         stdout,
         stderr,
@@ -337,5 +346,34 @@ impl Drop for Attributes {
     fn drop(&mut self) {
         // SAFETY: the attributes are initialized.
         unsafe { libc::posix_spawnattr_destroy(&mut self.0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{fs, os::unix::fs::PermissionsExt, sync::mpsc, thread};
+
+    use super::*;
+
+    #[test]
+    fn a_copy_of_the_socket_does_not_keep_the_supervisor_waiting() {
+        let name = format!("nono-client-{}", std::process::id());
+        let program = std::env::temp_dir().join(name);
+        // Like the supervisor, it waits for a request or for the end of the stream.
+        fs::write(&program, "#!/bin/sh\nexec /bin/cat <&3\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+        let running = spawn(&program).unwrap();
+        // A fork of the application holds such a copy.
+        let copy = running.control.try_clone().unwrap();
+
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            drop(running);
+            let _ = sender.send(());
+        });
+        let returned = receiver.recv_timeout(Duration::from_secs(10));
+        drop(copy);
+        fs::remove_file(program).unwrap();
+        assert!(returned.is_ok(), "the caller waits for the supervisor");
     }
 }
