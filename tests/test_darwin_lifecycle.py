@@ -135,6 +135,27 @@ def test_killed_caller_group_still_gets_a_clean_tree(work, tmp_path):
     assert not alive(int(pid_file.read_text()))
 
 
+def test_command_reads_the_standard_input_of_the_caller(work):
+    worker = textwrap.dedent(
+        f"""
+        import sys
+        sys.path.insert(0, {str(Path(__file__).parent)!r})
+        from pathlib import Path
+        from nono_py import sandboxed_exec
+        from test_darwin_lifecycle import caps_for
+        result = sandboxed_exec(caps_for(Path({str(work)!r})), ["/bin/sh", "-c", "cat; exit 3"])
+        sys.stdout.buffer.write(bytes(result.stdout))
+        sys.exit(result.exit_code)
+        """
+    )
+    # More than a pipe holds.
+    data = b"0123456789" * 30_000
+    result = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", worker], input=data, capture_output=True, check=False, timeout=30
+    )
+    assert (result.returncode, result.stdout) == (3, data), result.stderr
+
+
 def test_concurrent_calls_return_complete_output(work):
     def run(index: int) -> tuple[int, bytes]:
         result = sandboxed_exec(caps_for(work), ["/bin/sh", "-c", f"sleep 0.1; echo {index}"])
