@@ -138,15 +138,19 @@ fn exchange(control: &mut Peer, request: &ExecutionRequest) -> Result<i32, Clien
     let mut started = None;
     loop {
         let lost = match read_message(control) {
-            Ok(Some(SupervisorMessage::Started { child })) => {
+            Ok(Some(SupervisorMessage::Started { child })) if started.is_none() => {
                 started = Some(child);
                 continue;
             }
+            // Only a command that has started can need a cleanup.
             Ok(Some(SupervisorMessage::Finished {
                 exit_code,
                 cleanup,
                 error,
-            })) => return interpret(exit_code, cleanup, error),
+            })) if started.is_some() || cleanup == CleanupOutcome::NotStarted => {
+                return interpret(exit_code, cleanup, error);
+            }
+            Ok(Some(message)) => format!("unexpected message {message:?}"),
             Ok(None) => "it exited".to_string(),
             Err(error) => error.to_string(),
         };

@@ -34,6 +34,22 @@ fn fake_supervisor(dir: &TempDir, script: &str) -> PathBuf {
     path
 }
 
+const STARTED: &str =
+    r#"{"started":{"child":{"pid":99999,"unique_id":1,"start_sec":1,"start_usec":0}}}"#;
+const FINISHED: &str = r#"{"finished":{"exit_code":5,"cleanup":"complete","error":null}}"#;
+
+/// Writes the messages of a fake supervisor to a file.
+fn replies(dir: &TempDir, messages: &[&str]) -> String {
+    let mut data = Vec::new();
+    for message in messages {
+        data.extend((message.len() as u32).to_be_bytes());
+        data.extend(message.as_bytes());
+    }
+    let path = dir.path("replies");
+    fs::write(&path, data).unwrap();
+    path.display().to_string()
+}
+
 fn is_alive(pid: i32) -> bool {
     let info = SystemApi::load().unwrap().process_info(pid).unwrap();
     info.is_some_and(|info| !info.zombie)
@@ -116,14 +132,11 @@ fn a_dead_supervisor_is_noticed_when_another_process_holds_its_socket() {
 #[test]
 fn an_output_that_stays_open_is_reported_with_the_other_error() {
     let dir = TempDir::new("client-incomplete");
-    let message = br#"{"finished":{"exit_code":null,"cleanup":{"incomplete":{"remaining":[7]}},"error":null}}"#;
-    let reply = dir.path("reply");
-    let length = (message.len() as u32).to_be_bytes();
-    fs::write(&reply, [length.as_slice(), message].concat()).unwrap();
+    let incomplete = r#"{"finished":{"exit_code":null,"cleanup":{"incomplete":{"remaining":[7]}},"error":null}}"#;
     // Reading one byte waits until the client has sent its request.
     let script = format!(
         "/bin/sleep 15 3>&- &\nprintf kept\nhead -c 1 <&3 >/dev/null\ncat {} >&3\ncat <&3 >/dev/null",
-        reply.display()
+        replies(&dir, &[STARTED, incomplete])
     );
     let fake = fake_supervisor(&dir, &script);
     let started = Instant::now();
@@ -137,17 +150,34 @@ fn an_output_that_stays_open_is_reported_with_the_other_error() {
 #[test]
 fn a_supervisor_that_is_suspended_after_its_reply_does_not_block_the_caller() {
     let dir = TempDir::new("client-replied");
-    let message = br#"{"finished":{"exit_code":5,"cleanup":"complete","error":null}}"#;
-    let reply = dir.path("reply");
-    let length = (message.len() as u32).to_be_bytes();
-    fs::write(&reply, [length.as_slice(), message].concat()).unwrap();
-    let script = format!("cat {} >&3\nkill -STOP $$", reply.display());
+    let replies = replies(&dir, &[STARTED, FINISHED]);
+    let script = format!("cat {replies} >&3\nkill -STOP $$");
     let fake = fake_supervisor(&dir, &script);
     let request = shell("true", &dir.0);
     let (sender, receiver) = mpsc::channel();
     thread::spawn(move || sender.send(execute(&fake, request)));
     let output = receiver.recv_timeout(Duration::from_secs(10));
     assert_eq!(output.expect("the caller waits").unwrap().exit_code, 5);
+}
+
+#[test]
+fn replies_in_the_wrong_order_are_an_error() {
+    let dir = TempDir::new("client-order");
+    let incomplete =
+        r#"{"finished":{"exit_code":5,"cleanup":{"incomplete":{"remaining":[7]}},"error":null}}"#;
+    for messages in [
+        &[FINISHED][..],
+        &[incomplete],
+        &[STARTED, STARTED, FINISHED],
+    ] {
+        let replies = replies(&dir, messages);
+        let script = format!("cat {replies} >&3\ncat <&3 >/dev/null");
+        let fake = fake_supervisor(&dir, &script);
+        let result = execute(&fake, shell("true", &dir.0));
+        let error = result.err().map(|error| error.to_string());
+        let error = error.unwrap_or_else(|| panic!("accepted: {messages:?}"));
+        assert!(error.contains("unexpected message"), "{error}");
+    }
 }
 
 #[test]
