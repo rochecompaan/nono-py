@@ -101,7 +101,8 @@ pub fn execute(supervisor: &Path, mut request: ExecutionRequest) -> Result<Outpu
     }
 }
 
-/// Sends the request and returns the exit code of the command.
+/// Sends the request, returns the exit code of the command, and waits until the
+/// supervisor has exited.
 fn converse(
     control: UnixStream,
     supervisor: i32,
@@ -125,10 +126,18 @@ fn converse(
     };
     let mut control =
         Peer::new(control, supervisor, kill_if_stopped).map_err(|error| unwatched(&error))?;
-    write_message(&mut control, request)?;
+    let result = exchange(&mut control, request);
+    // The supervisor can also be suspended after its reply. If this fails, dropping
+    // the process waits without the check.
+    let _ = control.finish();
+    result
+}
+
+fn exchange(control: &mut Peer, request: &ExecutionRequest) -> Result<i32, ClientError> {
+    write_message(control, request)?;
     let mut started = None;
     loop {
-        let lost = match read_message(&mut control) {
+        let lost = match read_message(control) {
             Ok(Some(SupervisorMessage::Started { child })) => {
                 started = Some(child);
                 continue;

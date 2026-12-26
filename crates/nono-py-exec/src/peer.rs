@@ -6,6 +6,7 @@
 use std::{
     cell::Cell,
     io::{self, ErrorKind, Read, Write},
+    net::Shutdown,
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
         unix::net::UnixStream,
@@ -37,7 +38,8 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// `on_idle` runs about once per second while a read or a write waits.
+    /// `on_idle` runs about once per second while a read, a write or
+    /// [`Peer::finish`] waits.
     pub fn new(stream: UnixStream, pid: i32, on_idle: impl Fn() + 'static) -> io::Result<Self> {
         stream.set_nonblocking(true)?;
         // SAFETY: kqueue returns a new descriptor or -1.
@@ -75,6 +77,19 @@ impl Peer {
             self.add(*fd as usize, libc::EVFILT_READ, libc::EV_ONESHOT, 0)?;
         }
         self.next(timeout)
+    }
+
+    /// Ends the conversation and waits until the peer has exited. A fork of this
+    /// process can hold a copy of the socket, so closing it would not be enough.
+    pub fn finish(self) -> io::Result<()> {
+        // This fails when the peer has already closed its end.
+        let _ = self.stream.shutdown(Shutdown::Both);
+        while !self.exited.get() {
+            if self.next(Some(IDLE_INTERVAL))?.is_none() {
+                (self.on_idle)();
+            }
+        }
+        Ok(())
     }
 
     fn add(&self, ident: usize, filter: i16, flags: u16, fflags: u32) -> io::Result<()> {

@@ -8,6 +8,7 @@ use std::{
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -131,6 +132,22 @@ fn an_output_that_stays_open_is_reported_with_the_other_error() {
     assert!(error.contains("[7] remain"), "{error}");
     assert!(error.contains("captured 4 bytes of stdout"), "{error}");
     assert!(started.elapsed() < Duration::from_secs(8));
+}
+
+#[test]
+fn a_supervisor_that_is_suspended_after_its_reply_does_not_block_the_caller() {
+    let dir = TempDir::new("client-replied");
+    let message = br#"{"finished":{"exit_code":5,"cleanup":"complete","error":null}}"#;
+    let reply = dir.path("reply");
+    let length = (message.len() as u32).to_be_bytes();
+    fs::write(&reply, [length.as_slice(), message].concat()).unwrap();
+    let script = format!("cat {} >&3\nkill -STOP $$", reply.display());
+    let fake = fake_supervisor(&dir, &script);
+    let request = shell("true", &dir.0);
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || sender.send(execute(&fake, request)));
+    let output = receiver.recv_timeout(Duration::from_secs(10));
+    assert_eq!(output.expect("the caller waits").unwrap().exit_code, 5);
 }
 
 #[test]
