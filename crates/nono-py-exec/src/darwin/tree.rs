@@ -114,7 +114,8 @@ impl<'a, A: DarwinApi> CommandTree<'a, A> {
             .or_else(|_| self.attempt(attempt, reap))
     }
 
-    fn attempt(&mut self, limit: Duration, reap: &mut dyn FnMut()) -> Result<(), Incomplete> {
+    /// Like [`Self::cleanup`], but makes only one attempt.
+    pub fn attempt(&mut self, limit: Duration, reap: &mut dyn FnMut()) -> Result<(), Incomplete> {
         let deadline = Instant::now() + limit;
         self.freeze(deadline);
         loop {

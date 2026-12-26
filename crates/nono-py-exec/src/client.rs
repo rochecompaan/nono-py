@@ -181,7 +181,7 @@ fn interpret(
     }
 }
 
-/// Does the work of a supervisor that died, and describes the result.
+/// Tries once to do the work of a supervisor that died, and describes the result.
 fn recover(request: &ExecutionRequest, child: ProcessIdentity) -> String {
     let may_remain =
         |error: &dyn fmt::Display| format!("processes of the command may remain: {error}");
@@ -190,7 +190,7 @@ fn recover(request: &ExecutionRequest, child: ProcessIdentity) -> String {
         Err(error) => return may_remain(&error),
     };
     let membership = Membership::new(&request.execution_id);
-    match CommandTree::recover(&api, membership, child).cleanup(CLEANUP_ATTEMPT, &mut || {}) {
+    match CommandTree::recover(&api, membership, child).attempt(CLEANUP_ATTEMPT, &mut || {}) {
         Ok(()) => "all processes of the command were stopped".into(),
         Err(incomplete) => may_remain(&incomplete),
     }
