@@ -346,7 +346,7 @@ wheels = [
 
 [[package]]
 name = "nono-py"
-version = "0.16.0"
+version = "0.16.0+satyrn.1"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
