@@ -11,7 +11,6 @@ wheels/
 
 # Rust/Cargo artifacts
 target/
-Cargo.lock
 
 # Maturin artifacts
 python/nono_py/_bin/

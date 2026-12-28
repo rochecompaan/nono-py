@@ -47,6 +47,7 @@ dev = [
 ]
 
 [tool.maturin]
+locked = true
 features = ["pyo3/extension-module"]
 python-source = "python"
 module-name = "nono_py._nono_py"
