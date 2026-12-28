@@ -44,7 +44,16 @@ time.sleep(60 if ending == "wait" else 0)
 
 def caps_for(work: Path) -> CapabilitySet:
     caps = CapabilitySet()
-    for path in {"/usr", "/bin", "/System", "/Library", "/dev", sys.prefix, sys.base_prefix}:
+    for path in {
+        "/usr",
+        "/bin",
+        "/System",
+        "/Library",
+        "/dev",
+        "/nix/store",
+        sys.prefix,
+        sys.base_prefix,
+    }:
         caps.allow_path(path, AccessMode.READ)
     caps.allow_path(str(work), AccessMode.READ_WRITE)
     return caps
